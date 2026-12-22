@@ -6,7 +6,7 @@ from copy import deepcopy
 from jsonschema import Draft202012Validator
 
 from .common import label, parse_json
-from .stream import assemble
+from .stream import assemble, litellm_stream
 
 APIS = ("messages", "chat", "responses", "gemini")
 TOOL = "lookup_order"
@@ -34,6 +34,10 @@ TASK = (
 
 class Violation(ValueError):
     """Fixed diagnostic codes only. No raw inputs in the error message."""
+
+
+class LiteLLMFraming(Violation):
+    """Strict decoding failed, but the same turn parsed with LiteLLM framing."""
 
 
 class Inconclusive(ValueError):
@@ -241,25 +245,52 @@ def finish(api, reply, receipt):
     require(final_text(api, reply).strip() == receipt, "wrong_receipt")
 
 
+_STREAM_ERRORS = (
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    IndexError,
+    RecursionError,
+    OverflowError,
+)
+
+
+def _parses_with_litellm(api, body, parse):
+    # A recognized suffix alone does not prove that the stream was complete.
+    try:
+        normalized, notes = litellm_stream(api, body)
+        if not notes:
+            return False
+        parse(normalized)
+        return True
+    except _STREAM_ERRORS:
+        return False
+
+
 def decode(api, reply, *, tool, parallel=False):
     require(isinstance(reply, dict) and reply.get("error") is None, "upstream_error")
-    if isinstance(reply, dict) and "sse" in reply:
-        require(api in APIS, "unknown_protocol")
-        try:
-            if not tool and api in ("messages", "chat"):
-                from .textstream import assemble_text
+    if "sse" not in reply:
+        return reply
+    require(api in APIS, "unknown_protocol")
 
-                return assemble_text(api, reply["content_type"], reply["sse"])
-            if api in ("responses", "gemini"):
-                from .native_stream import assemble_native
+    def parse(body):
+        if not tool and api in ("messages", "chat"):
+            from .textstream import assemble_text
 
-                parser = assemble_native
-            else:
-                parser = assemble
-            return parser(api, reply["content_type"], reply["sse"], parallel=parallel)
-        except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
-            raise Violation("invalid_stream") from None
-    return reply
+            return assemble_text(api, reply["content_type"], body)
+        if api in ("responses", "gemini"):
+            from .native_stream import assemble_native
+
+            return assemble_native(api, reply["content_type"], body, parallel=parallel)
+        return assemble(api, reply["content_type"], body, parallel=parallel)
+
+    try:
+        return parse(reply["sse"])
+    except _STREAM_ERRORS:
+        if api in ("chat", "responses") and _parses_with_litellm(api, reply["sse"], parse):
+            raise LiteLLMFraming("invalid_stream") from None
+        raise Violation("invalid_stream") from None
 
 
 def tool_roundtrip(api, initial, send, *, optional=False):

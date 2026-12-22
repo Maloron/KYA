@@ -43,7 +43,8 @@ def gateway(request, change=None):
 @pytest.mark.parametrize("api", ["chat", "responses"])
 @pytest.mark.parametrize("name", ["text.sse", "parallel.sse"])
 def test_profile_is_opt_in_and_counts_each_turn(api, name):
-    assert check(api, name, gateway)["reason"] == "invalid_stream"
+    strict = check(api, name, gateway)
+    assert strict["reason"] == "invalid_stream" and strict["stream_profile_hint"] == "litellm"
     row = check(api, name, gateway, "litellm")
     assert row["status"] == "PASS"
     kind = "chat_usage_placeholder" if api == "chat" else "responses_done_suffix"
@@ -102,8 +103,24 @@ def test_placeholder_never_hides_invalid_chat_output(name, edit):
     ],
 )
 def test_done_cannot_complete_or_repair_a_broken_response(edit):
+    strict = check("responses", "text.sse", lambda q: gateway(q, edit))
+    assert "stream_profile_hint" not in strict
     row = check("responses", "text.sse", lambda q: gateway(q, edit), "litellm")
     assert row["status"] == "FAIL" and "private" not in str(row)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("turn", [1, 2])
+def test_hint_checks_only_the_failed_turn_without_retry(api, turn):
+    calls = []
+
+    def peer(req):
+        calls.append(req.turn)
+        return gateway(req) if req.turn == turn else demo.transport(req)
+
+    row = check(api, "tool.sse", peer)
+    assert row["stream_profile_hint"] == "litellm" and row["status"] == "FAIL"
+    assert row["calls"] == turn and calls == list(range(1, turn + 1))
 
 
 @pytest.mark.parametrize("name", ["text.sse", "parallel.sse", "tool.sse", "no_tool.sse"])

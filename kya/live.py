@@ -204,6 +204,27 @@ def _sessions(args, endpoints, budget):
     return sessions
 
 
+def _explain(row):
+    if "content_type" in row:
+        info = row["content_type"]
+        actual = {"missing": "тип отсутствует", "other": "неизвестный тип скрыт"}.get(
+            info["actual"], f"получен {info['actual']}"
+        )
+        row["hint"] = (
+            f"Ход {info['turn']}. Ожидался Content-Type {info['expected']}, {actual}. "
+            "Проверьте, совпадает ли заголовок с форматом ответа."
+        )
+    elif row.get("stream_profile_hint") and row["target"] == "candidate":
+        row["hint"] = (
+            f"Ход {row['calls']}. KYA разобрал этот поток в режиме LiteLLM. "
+            "Если клиент поддерживает такой формат, повторите сценарий с --stream-profile litellm. "
+            "Повтор может стоить денег."
+        )
+    elif row["reason"] == "invalid_stream":
+        row.pop("stream_profile_hint", None)
+        row["hint"] = "Проверьте порядок событий, идентификаторы фрагментов и завершение потока."
+
+
 def _execute(args, cases, targets, sessions, catalog):
     result = core.run_suite(
         targets,
@@ -219,6 +240,7 @@ def _execute(args, cases, targets, sessions, catalog):
             row.update(status="SKIPPED", reason="target_stopped", calls=0)
             if "comparison" in row:
                 row["comparison"] = "NOT_COMPARABLE"
+        _explain(row)
     return result
 
 
@@ -254,6 +276,11 @@ def _markdown(data):
         lines.append("| " + " | ".join(x or "—" for x in cells) + " |")
         for note in row.get("stream_adjustments", []):
             lines.append(f"| | Ход {note['turn']} | | | | {note['kind']} | |")
+    hints = [row for row in data["rows"] if row.get("hint")]
+    if hints:
+        lines += ["", "## Подсказки", ""]
+        for row in hints:
+            lines.append(f"- `{row['target']}` · `{row['scenario']}` — {row['hint']}")
     return "\n".join(lines)
 
 

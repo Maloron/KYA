@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kya import demo
+from kya import Reply, demo, live
 from kya.__main__ import main
 
 BASE = "https://gateway.example/v1"
@@ -326,3 +326,91 @@ def test_gateway_stream_profile_is_explicit_and_scoped(compatible, wire, capsys)
     assert control["status"] == "PASS" and "stream_profile" not in control
     assert candidate["status"] == ("PASS" if compatible else "FAIL")
     assert candidate["comparison"] == ("NOT_COMPARABLE" if compatible else "CANDIDATE_FAILED")
+    assert len(wire.calls) == 2
+    if compatible:
+        assert "hint" not in candidate and "stream_profile_hint" not in candidate
+    else:
+        assert candidate["reason"] == "invalid_stream"
+        assert candidate["stream_profile_hint"] == "litellm"
+        assert "--stream-profile litellm" in candidate["hint"]
+        assert "stream_adjustments" not in candidate
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+@pytest.mark.parametrize(
+    "case,header,expected,actual",
+    [
+        (
+            "text.sse",
+            "Application/Vnd.Amazon.EventStream; private-body",
+            "text/event-stream",
+            "application/vnd.amazon.eventstream",
+        ),
+        ("text.json", "TEXT/HTML; charset=utf-8", "application/json", "text/html"),
+        ("text.sse", "application/private-body", "text/event-stream", "other"),
+        ("text.json", "", "application/json", "missing"),
+    ],
+)
+def test_wrong_mime_is_safe_even_with_binary_body(
+    case, header, expected, actual, as_json, monkeypatch, capsys
+):
+    os.environ.update(AUTH)
+    monkeypatch.setattr(live, "_post", lambda *args: Reply(200, header, b"\xffprivate-body"))
+    options = ["--json"] if as_json else []
+    assert cli("--send", "--base-url", BASE, "--case", case, *options) == 1
+    text = capsys.readouterr().out
+    sanitized(text)
+    assert "wrong_content_type" in text and "Content-Type" in text and expected in text
+    assert "litellm" not in text
+    if as_json:
+        (row,) = json.loads(text)["rows"]
+        assert row["content_type"] == {"turn": 1, "expected": expected, "actual": actual}
+        assert row["status"] == "FAIL" and row["http"] == [200]
+    else:
+        assert "## Подсказки" in text
+        assert {"other": "скрыт", "missing": "отсутствует"}.get(actual, actual) in text
+
+
+def test_wrong_type_on_second_turn_and_valid_parameters(monkeypatch, capsys):
+    os.environ.update(AUTH)
+
+    def reply(req, *args):
+        if req.turn == 2:
+            return Reply(200, "application/json", b"private-body")
+        return Reply(200, "Text/Event-Stream; charset=UTF-8", demo.transport(req).body)
+
+    monkeypatch.setattr(live, "_post", reply)
+    assert cli("--send", "--case", "tool.sse", "--max-calls", "2", "--json", api="messages") == 1
+    text = capsys.readouterr().out
+    sanitized(text)
+    (row,) = json.loads(text)["rows"]
+    assert row["content_type"]["turn"] == 2 and row["calls"] == 2 and "Ход 2" in row["hint"]
+
+
+@pytest.mark.parametrize("gateway", [False, True])
+def test_only_the_gateway_gets_profile_advice(gateway, monkeypatch, capsys):
+    os.environ.update(AUTH)
+    calls = []
+
+    def reply(req, *args):
+        calls.append(req.turn)
+        raw = demo.transport(req)
+        return Reply(200, raw.content_type, raw.body + "data: [DONE]\n\n")
+
+    monkeypatch.setattr(live, "_post", reply)
+    options = ["--base-url", BASE] if gateway else []
+    assert cli("--send", "--case", "text.sse", *options, api="responses") == 1
+    text = capsys.readouterr().out
+    sanitized(text)
+    assert calls == [1] and "invalid_stream" in text and "## Подсказки" in text
+    assert ("--stream-profile litellm" in text) == gateway
+
+
+@pytest.mark.parametrize("api", MODELS)
+def test_broken_stream_gets_no_profile_advice(api, monkeypatch, capsys):
+    os.environ.update(AUTH)
+    monkeypatch.setattr(live, "_post", lambda *args: Reply(200, "text/event-stream", "data: [DONE]\n\n"))
+    assert cli("--send", "--base-url", BASE, "--case", "text.sse", "--json", api=api) == 1
+    (row,) = json.loads(capsys.readouterr().out)["rows"]
+    assert row["reason"] == "invalid_stream" and "порядок событий" in row["hint"]
+    assert "litellm" not in str(row)

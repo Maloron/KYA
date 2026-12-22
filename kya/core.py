@@ -205,6 +205,17 @@ def _diagnostic(case, error, fallback):
     return fallback
 
 
+_REPORT_TYPES = {
+    "application/json",
+    "text/event-stream",
+    "application/vnd.amazon.eventstream",
+    "application/octet-stream",
+    "application/problem+json",
+    "text/html",
+    "text/plain",
+}
+
+
 def _check(target, case, transport, *, skip=None):
     row = {
         "target": target.name,
@@ -251,9 +262,16 @@ def _check(target, case, transport, *, skip=None):
         if not isinstance(reply.content_type, str) or not isinstance(reply.body, (str, bytes)):
             raise _Unavailable("invalid_adapter_reply")
         mime = reply.content_type.partition(";")[0].strip().lower()
+        expected = "text/event-stream" if case.stream else "application/json"
+        if mime != expected:
+            row["content_type"] = {
+                "turn": req.turn,
+                "expected": expected,
+                "actual": mime if mime in _REPORT_TYPES else ("other" if mime else "missing"),
+            }
+            raise contract.Violation("wrong_content_type")
         raw = reply.body.decode("utf-8") if isinstance(reply.body, bytes) else reply.body
         if case.stream:
-            contract.require(mime == "text/event-stream", "wrong_content_type")
             if target.stream_profile == "litellm":
                 try:
                     raw, notes = litellm_stream(target.api, raw)
@@ -262,7 +280,6 @@ def _check(target, case, transport, *, skip=None):
                 for note in notes:
                     row.setdefault("stream_adjustments", []).append({"turn": row["calls"], "kind": note})
             return {"content_type": mime, "sse": raw}
-        contract.require(mime == "application/json", "wrong_content_type")
         parsed = parse_json(raw)
         contract.require(isinstance(parsed, dict) and "sse" not in parsed, "invalid_json_object")
         return parsed
@@ -281,6 +298,8 @@ def _check(target, case, transport, *, skip=None):
     except contract.Violation as error:
         row["status"] = "FAIL"
         row["reason"] = _diagnostic(case, error, "custom_check_failed")
+        if isinstance(error, contract.LiteLLMFraming) and target.stream_profile == "strict":
+            row["stream_profile_hint"] = "litellm"
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError, OverflowError):
         row.update(status="FAIL", reason="malformed_response")
     return row
