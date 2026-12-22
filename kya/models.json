@@ -1,0 +1,15 @@
+{
+  "format": "kya.models/1",
+  "models": [
+    {"id": "claude-haiku-4-5", "api": "messages", "source": "example", "as_of": "2025-11-01", "mode": "budget", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "pdf", "reasoning", "reasoning_off", "usage", "limits"], "exclude": []},
+    {"id": "claude-sonnet-4-5", "api": "messages", "source": "example", "as_of": "2025-11-01", "mode": "budget", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "pdf", "reasoning", "reasoning_off", "usage", "limits"], "exclude": []},
+    {"id": "gpt-4.1", "api": "chat", "source": "example", "as_of": "2025-11-01", "mode": "none", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "usage", "limits"], "exclude": []},
+    {"id": "gpt-4.1-mini", "api": "chat", "source": "example", "as_of": "2025-11-01", "mode": "none", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "usage", "limits"], "exclude": []},
+    {"id": "o4-mini", "api": "chat", "source": "example", "as_of": "2025-11-01", "mode": "effort", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "reasoning", "usage", "limits"], "exclude": ["reasoning_off"]},
+    {"id": "gpt-4.1", "api": "responses", "source": "example", "as_of": "2025-11-01", "mode": "none", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "usage", "limits"], "exclude": []},
+    {"id": "gpt-4.1-mini", "api": "responses", "source": "example", "as_of": "2025-11-01", "mode": "none", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "usage", "limits"], "exclude": []},
+    {"id": "o4-mini", "api": "responses", "source": "example", "as_of": "2025-11-01", "mode": "effort", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "reasoning", "usage", "limits"], "exclude": ["reasoning_off"]},
+    {"id": "gemini-2.5-flash", "api": "gemini", "source": "example", "as_of": "2025-11-01", "mode": "budget", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "pdf", "reasoning", "reasoning_off", "usage", "limits"], "exclude": []},
+    {"id": "gemini-2.5-pro", "api": "gemini", "source": "example", "as_of": "2025-11-01", "mode": "budget", "check": ["text", "stream", "tools", "choice", "forced", "parallel", "structured", "image", "pdf", "reasoning", "usage", "limits"], "exclude": ["reasoning_off"]}
+  ]
+}

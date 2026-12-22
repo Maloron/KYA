@@ -1,0 +1,307 @@
+"""Opt-in HTTPS runner for synthetic checks. All network access is confined to this module."""
+
+import getpass
+import http.client
+import json
+import os
+import re
+import sys
+import warnings
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import core, extended
+from .catalog import load_catalog
+from .common import label
+from .usage import LIMIT_FIELDS
+
+# Base paths include the API version. Only a separate, explicit key is used for custom hosts.
+DEFAULTS = {
+    "chat": ("https://api.openai.com/v1", "OPENAI_API_KEY", "/chat/completions"),
+    "responses": ("https://api.openai.com/v1", "OPENAI_API_KEY", "/responses"),
+    "messages": ("https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "/messages"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY", ""),
+}
+FIXED = {"usage": 128, "limit": 16, "reject_limit": -1, "reasoning": 2048, "reasoning_off": 128}
+MAX_BYTES = 8 * 1024 * 1024
+
+
+class SettingsError(ValueError):
+    """Only constant instructions may be displayed to the user."""
+
+
+def register(sub):
+    p = sub.add_parser("live", allow_abbrev=False, help="План или вызов API со своим ключом")
+    p.add_argument("--api", choices=DEFAULTS, required=True)
+    p.add_argument("--model", required=True, help="ID модели без ключей и параметров URL")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--case", action="append", help="Можно повторять. По умолчанию text.json")
+    group.add_argument("--profile", choices=extended.PROFILES)
+    p.add_argument("--matrix", action="store_true", help="Учесть встроенный каталог моделей")
+    p.add_argument("--catalog", type=Path, help="Учесть свой каталог вместо встроенного")
+    p.add_argument("--base-url", help="HTTPS-адрес шлюза вместе с версией API")
+    p.add_argument("--gateway-auth", choices=("native", "bearer"), default="native")
+    p.add_argument("--gateway-model", help="Имя той же модели на шлюзе")
+    p.add_argument("--stream-profile", choices=("strict", "litellm"), default="strict")
+    p.add_argument("--compare", action="store_true", help="Сравнить официальный API и шлюз")
+    p.add_argument("--max-calls", type=int, default=1, help="Предел запросов на весь запуск")
+    p.add_argument("--max-tokens", type=int, default=2048, help="Лимит обычного ответа, от 1 до 8192")
+    p.add_argument("--send", action="store_true", help="Выполнить план. Возможны списания")
+    p.add_argument("--out", type=Path, help="Новый файл Markdown или JSON")
+    p.add_argument("--json", action="store_true", help="Вывести JSON вместо Markdown")
+
+
+def _key(env, host):
+    value = os.environ.get(env)
+    if not value and sys.stdin.isatty():
+        # getpass can fall back to visible input. Abort before it does.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                value = getpass.getpass(f"Ключ для {host} ({env}, ввод скрыт) > ")
+            except (getpass.GetPassWarning, EOFError, OSError):
+                value = None
+    if not value or not re.fullmatch(r"[!-~]{1,4096}", value):
+        raise SettingsError(f"Задайте {env} или запустите в интерактивном терминале.")
+    return value
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    host: str
+    port: int | None
+    path: str
+    env: str
+    model: str
+    bearer: bool
+
+
+def _endpoint(args, gateway):
+    base, env, suffix = DEFAULTS[args.api]
+    model = args.model
+    if gateway:
+        base = args.base_url
+        env = "KYA_GATEWAY_KEY"
+        model = args.gateway_model or model
+    label(model)
+    if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._~-]+)*/?", base):
+        raise SettingsError("Нужен базовый HTTPS-адрес без логина, ключа, параметров и фрагмента.")
+    parts = urlsplit(base)
+    if not parts.hostname or parts.port == 0 or set(parts.path.split("/")) & {".", ".."}:
+        raise SettingsError("Проверьте адрес шлюза.")
+    if args.api == "gemini" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", model):
+        raise SettingsError("Для Gemini нужен короткий ID без префикса models/.")
+    bearer = args.api in ("chat", "responses") or (gateway and args.gateway_auth == "bearer")
+    return Endpoint(parts.hostname, parts.port, parts.path.rstrip("/") + suffix, env, model, bearer)
+
+
+def _wire(req, endpoint, cap):
+    api = req.target.api
+    body = dict(req.body)
+    path = endpoint.path
+    if api == "gemini":
+        method = "streamGenerateContent?alt=sse" if req.stream else "generateContent"
+        path += f"/models/{endpoint.model}:{method}"
+        config = body["generationConfig"] = dict(body.get("generationConfig", {}))
+    else:
+        body["model"] = endpoint.model
+        config = body
+    if req.scenario.split(".")[0] not in FIXED:
+        config[LIMIT_FIELDS[api]] = cap
+    payload = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    return path, payload
+
+
+def _post(req, endpoint, key, cap):
+    path, body = _wire(req, endpoint, cap)
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream" if req.stream else "application/json",
+    }
+    if req.target.api == "messages":
+        headers["anthropic-version"] = "2023-06-01"
+    if endpoint.bearer:
+        headers["Authorization"] = "Bearer " + key
+    else:
+        headers["x-goog-api-key" if req.target.api == "gemini" else "x-api-key"] = key
+    conn = http.client.HTTPSConnection(endpoint.host, port=endpoint.port, timeout=90)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        response = conn.getresponse()
+        data = response.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("response too large")
+        return core.Reply(response.status, response.getheader("Content-Type") or "", data)
+    finally:
+        conn.close()
+
+
+class _Session:
+    """Stop one target on access, service or connection failure. Never retry automatically."""
+
+    def __init__(self, endpoint, key, cap):
+        self.endpoint, self.key, self.cap = endpoint, key, cap
+        self.stopped = False
+        self.skipped = set()
+
+    def __call__(self, req):
+        if self.stopped:
+            self.skipped.add(req.scenario)
+            raise RuntimeError("stopped")
+        self.stopped = True
+        reply = _post(req, self.endpoint, self.key, self.cap)
+        self.stopped = not (reply.status == 200 or reply.status in (400, 422))
+        return reply
+
+
+def _prepare(args):
+    if args.base_url == "" or args.gateway_model == "":
+        raise SettingsError("Укажите непустой адрес и ID модели или уберите параметр.")
+    if not args.base_url and (
+        args.compare
+        or args.gateway_model
+        or args.gateway_auth != "native"
+        or args.stream_profile != "strict"
+    ):
+        raise SettingsError("Для параметров шлюза и сравнения нужен --base-url.")
+    if not 1 <= args.max_tokens <= 8192 or args.max_calls < 1:
+        raise SettingsError("Проверьте --max-calls и --max-tokens.")
+    if args.profile:
+        cases = extended.profile(args.profile)
+    else:
+        available = {c.name: c for c in extended.profile("extended")}
+        names = args.case or ["text.json"]
+        if not set(names) <= available.keys() or len(set(names)) != len(names):
+            raise SettingsError("Проверьте названия и повторы --case в методологии.")
+        cases = tuple(available[name] for name in names)
+    endpoints = {}
+    if not args.base_url or args.compare:
+        endpoints["reference"] = _endpoint(args, False)
+    if args.base_url:
+        endpoints["candidate"] = _endpoint(args, True)
+    targets = [
+        core.Target(name, args.api, args.model, args.stream_profile if name == "candidate" else "strict")
+        for name in endpoints
+    ]
+    catalog = load_catalog(args.catalog) if args.matrix or args.catalog else None
+    return cases, targets, endpoints, catalog
+
+
+def _sessions(args, endpoints, budget):
+    if not budget["max_calls"]:
+        raise SettingsError("Нет применимых сценариев. Проверьте план без --send.")
+    if budget["max_calls"] > args.max_calls:
+        raise SettingsError(f"План требует до {budget['max_calls']} вызовов. Проверьте --max-calls.")
+    sessions = {}
+    for name, ep in endpoints.items():
+        key = _key(ep.env, ep.host)
+        if name == "candidate" and "reference" in sessions and sessions["reference"].key == key:
+            raise SettingsError("Используйте разные ключи для шлюза и эталона.")
+        sessions[name] = _Session(ep, key, args.max_tokens)
+    return sessions
+
+
+def _execute(args, cases, targets, sessions, catalog):
+    result = core.run_suite(
+        targets,
+        sessions,
+        max_calls=args.max_calls,
+        scenarios=cases,
+        reference="reference" if args.compare else None,
+        catalog=catalog,
+    )
+    for row in result["rows"]:
+        if row["scenario"] in sessions[row["target"]].skipped:
+            result["calls"] -= row["calls"]
+            row.update(status="SKIPPED", reason="target_stopped", calls=0)
+            if "comparison" in row:
+                row["comparison"] = "NOT_COMPARABLE"
+    return result
+
+
+def _markdown(data):
+    lines = [
+        "# KYA · " + ("Результаты запросов" if data["sent"] else "План без отправки"),
+        "",
+        f"Модель `{data['model']}` · {data['api']} · до {data['plan']['max_calls']} запросов.",
+        "",
+    ]
+    if not data["sent"]:
+        lines += ["Для запуска нужны --send и достаточный --max-calls. Возможны списания.", ""]
+    else:
+        counts = Counter(r["status"] for r in data["rows"])
+        lines += [
+            f"Вызовов адаптера · {data['calls']}. " + " · ".join(f"{k} {v}" for k, v in counts.items()),
+            "",
+        ]
+    lines += [
+        "| Сторона | Проверка | Лимит выхода | HTTP | Итог | Причина | Сравнение |",
+        "|---|---|---:|---|---|---|---|",
+    ]
+    for row in data["rows"]:
+        cells = [
+            row["target"],
+            row["scenario"],
+            str(data["limits"][row["scenario"]]),
+            ", ".join(map(str, row.get("http", ()))),
+            row["status"],
+            row.get("reason"),
+            row.get("comparison"),
+        ]
+        lines.append("| " + " | ".join(x or "—" for x in cells) + " |")
+        for note in row.get("stream_adjustments", []):
+            lines.append(f"| | Ход {note['turn']} | | | | {note['kind']} | |")
+    return "\n".join(lines)
+
+
+def main(args):
+    started = False
+    try:
+        cases, targets, endpoints, catalog = _prepare(args)
+        budget = core.plan(targets, cases, catalog=catalog)
+        data = {"sent": args.send, "api": args.api, "model": args.model, "plan": budget}
+        data["limits"] = {c.name: FIXED.get(c.name.split(".")[0], args.max_tokens) for c in cases}
+        if args.out and args.out.exists():
+            raise SettingsError("Файл уже есть. Укажите новый путь.")
+        if args.send:
+            sessions = _sessions(args, endpoints, budget)
+        else:
+            data["rows"] = []
+            for t in targets:
+                skip = budget.get("by_target", {}).get(t.name, {}).get("skip", {})
+                for c in cases:
+                    data["rows"].append(
+                        {
+                            "target": t.name,
+                            "scenario": c.name,
+                            "status": "SKIPPED" if c.name in skip else "PLANNED",
+                            "reason": skip.get(c.name),
+                        }
+                    )
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("x", encoding="utf-8") if args.out else nullcontext(sys.stdout) as dest:
+            if args.send:
+                started = True
+                data.update(_execute(args, cases, targets, sessions, catalog))
+            text = json.dumps(data, ensure_ascii=False, indent=2) if args.json else _markdown(data)
+            try:
+                print(text, file=dest)
+            except UnicodeEncodeError:
+                dest.buffer.write((text + "\n").encode("utf-8"))
+        if args.send and any(row["status"] not in ("PASS", "SKIPPED") for row in data["rows"]):
+            return 1
+        return 0
+    except SettingsError as exc:
+        print(str(exc), file=sys.stderr)
+    except KeyboardInterrupt:
+        print("Остановлено. Уже отправленные запросы могут быть оплачены.", file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        if started:
+            print("Отчёт не завершён. Часть запросов уже могла пройти. Проверьте расход.", file=sys.stderr)
+        else:
+            print("Проверьте параметры, доступ к файлам и каталог моделей.", file=sys.stderr)
+    return 2

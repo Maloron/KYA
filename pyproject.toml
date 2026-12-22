@@ -1,0 +1,25 @@
+[project]
+name = "kya"
+version = "0.6.0rc1"
+description = "KYA: KnowYourApi — API compatibility checks for JSON and SSE"
+requires-python = ">=3.10"
+dependencies = ["jsonschema>=4.23,<5"]
+
+[project.scripts]
+kya = "kya.__main__:main"
+
+[build-system]
+requires = ["uv_build>=0.10.7,<0.11"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+
+[dependency-groups]
+dev = ["pytest>=8.3,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 108
