@@ -48,6 +48,8 @@ def register(sub):
     p.add_argument("--route-tag", help="Нейтральная метка закреплённого маршрута, например control-a")
     p.add_argument("--stream-profile", choices=("strict", "litellm"), default="strict")
     p.add_argument("--compare", action="store_true", help="Сравнить официальный API и шлюз")
+    p.add_argument("--dubias-root", help="Доверенный локальный каталог Dubias с SDK и банком")
+    p.add_argument("--fingerprint-only", action="store_true", help="Только Dubias, без сценариев API")
     p.add_argument("--max-calls", type=int, default=1, help="Предел запросов на весь запуск")
     p.add_argument("--max-tokens", type=int, default=2048, help="Лимит обычного ответа, от 1 до 8192")
     p.add_argument("--send", action="store_true", help="Выполнить план. Возможны списания")
@@ -262,6 +264,12 @@ def _markdown(data):
             f"Вызовов адаптера · {data['calls']}. " + " · ".join(f"{k} {v}" for k, v in counts.items()),
             "",
         ]
+    if "fingerprint" in data["plan"]:
+        from .fingerprint_flow import describe
+
+        lines += describe(data) + [""]
+    if not data["rows"]:
+        return "\n".join(lines)
     lines += [
         "| Сторона | Проверка | Лимит выхода | HTTP | Итог | Причина | Сравнение |",
         "|---|---|---:|---|---|---|---|",
@@ -291,7 +299,27 @@ def main(args):
     started = False
     try:
         cases, targets, endpoints, catalog = _prepare(args)
-        budget = core.plan(targets, cases, catalog=catalog)
+        if args.dubias_root is not None and not args.dubias_root.strip():
+            raise SettingsError("Укажите непустой путь к доверенному локальному каталогу Dubias.")
+        if args.fingerprint_only:
+            if not args.dubias_root or args.profile or args.case or args.matrix or args.catalog:
+                raise SettingsError("Для --fingerprint-only укажите --dubias-root без сценариев и матрицы.")
+            cases = ()
+        budget = (
+            core.plan(targets, cases, catalog=catalog)
+            if cases
+            else {"targets": list(endpoints), "scenarios": {}, "max_calls": 0}
+        )
+        if args.dubias_root:
+            from . import fingerprint_flow
+
+            if cases and not budget["max_calls"]:
+                raise SettingsError("Нет проверок API. Для отдельной серии используйте --fingerprint-only.")
+            if args.route_tag == "reference":
+                raise SettingsError("Выберите отдельную метку для шлюза.")
+            detector = fingerprint_flow.prepare(args, targets, budget)
+            if args.fingerprint_only and args.send and not budget["fingerprint"]["available"]:
+                raise SettingsError("В банке Dubias нет эталона этой модели. Запросов не было.")
         data = {"sent": args.send, "api": args.api, "model": args.model, "plan": budget}
         data["limits"] = {c.name: FIXED.get(c.name.split(".")[0], args.max_tokens) for c in cases}
         if args.out and args.out.exists():
@@ -304,6 +332,9 @@ def main(args):
             ):
                 data["run"]["same_endpoint"] = True
             sessions = _sessions(args, endpoints, budget)
+            prompts = (
+                detector.challenges() if args.dubias_root and budget["fingerprint"]["available"] else None
+            )
         else:
             data["rows"] = []
             for t in targets:
@@ -322,13 +353,23 @@ def main(args):
         with args.out.open("x", encoding="utf-8") if args.out else nullcontext(sys.stdout) as dest:
             if args.send:
                 started = True
-                data.update(_execute(args, cases, targets, sessions, catalog))
+                if cases:
+                    data.update(_execute(args, cases, targets, sessions, catalog))
+                    data["plan"] = budget
+                else:
+                    data.update(calls=0, rows=[], reference=None)
+                if prompts:
+                    fingerprint_flow.run(data, detector, prompts, targets, sessions)
             text = json.dumps(data, ensure_ascii=False, indent=2) if args.json else _markdown(data)
             try:
                 print(text, file=dest)
             except UnicodeEncodeError:
                 dest.buffer.write((text + "\n").encode("utf-8"))
         if args.send and any(row["status"] not in ("PASS", "SKIPPED") for row in data["rows"]):
+            return 1
+        if data.get("fingerprint_skipped") or any(
+            s["decision"] != "scored" for s in data.get("scores", [])
+        ):
             return 1
         return 0
     except SettingsError as exc:

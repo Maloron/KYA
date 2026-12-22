@@ -73,8 +73,21 @@ def _observation(report, target):
     expected = {(side, name) for side in plan["targets"] for name in plan["scenarios"]}
     actual = [(row["target"], row["scenario"]) for row in report["rows"]]
     _check(set(actual) == expected and len(actual) == len(expected))
-    _check(type(report["calls"]) is int and report["calls"] == sum(row["calls"] for row in report["rows"]))
-    _check(0 < report["calls"] <= plan["max_calls"])
+    api_calls = sum(row["calls"] for row in report["rows"])
+    extra_calls = extra_limit = 0
+    if "fingerprint" in plan:
+        fp = plan["fingerprint"]
+        extra_limit = fp["max_calls"]
+        _check(extra_limit == (3 * len(plan["targets"]) if fp["available"] else 0))
+        series = report.get("scores", [])
+        _check(isinstance(series, list) and len(series) <= len(plan["targets"]))
+        for sample in series:
+            codes = sample["statuses"]
+            _check(sample["model"] == fp["model"] and isinstance(codes, list) and 1 <= len(codes) <= 3)
+            _check(all(v is None or (type(v) is int and 100 <= v <= 599) for v in codes))
+            extra_calls += len(codes)
+    _check(type(report["calls"]) is int and report["calls"] == api_calls + extra_calls)
+    _check(0 < api_calls <= plan["max_calls"] - extra_limit and extra_calls <= extra_limit)
     _check(
         "candidate" in plan["targets"] or not {"route_tag", "route_hash", "same_endpoint"}.intersection(run)
     )

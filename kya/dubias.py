@@ -40,6 +40,10 @@ def _row(score: dict) -> dict:
         raise ValueError("Invalid Dubias sample count")
     rank = top = confidence = None
     if decision == "scored":
+        if "statuses" in score and (
+            score["statuses"] != [200, 200, 200] or any(type(v) is not int for v in score["statuses"])
+        ):
+            raise ValueError("Incomplete HTTP evidence")
         rank = score.get("rank")
         candidates = score.get("top3")
         if used != 3 or type(rank) is not int or rank < 1:
@@ -71,21 +75,68 @@ def _row(score: dict) -> dict:
     }
 
 
+def _validate_live(doc, scores, skipped):
+    plan = doc["plan"]
+    fp = plan["fingerprint"]
+    targets = plan.get("targets")
+    if targets not in (["reference"], ["candidate"], ["reference", "candidate"]):
+        raise ValueError("Invalid targets")
+    route = doc.get("run", {}).get("route_tag", "candidate")
+    expected = {label(route) if name == "candidate" else name for name in targets}
+    if len(expected) != len(targets) or ("candidate" in targets and route == "reference"):
+        raise ValueError("Ambiguous route tags")
+    if not fp["available"]:
+        return expected
+    actual = [s.get("tag") for s in scores] + skipped
+    if len(actual) != len(expected) or set(actual) != expected:
+        raise ValueError("Missing or duplicate series")
+    for score in scores:
+        codes = score.get("statuses")
+        if (
+            score.get("model") != fp.get("model")
+            or not isinstance(codes, list)
+            or not 1 <= len(codes) <= 3
+            or any(v is not None and (type(v) is not int or not 100 <= v <= 599) for v in codes)
+            or (score["decision"] != "partial" and codes != [200, 200, 200])
+            or (score["decision"] == "partial" and codes[-1] != score.get("http"))
+        ):
+            raise ValueError("Inconsistent live series")
+    return expected
+
+
 def summarize(doc: dict, controls: tuple[str, ...] = ()) -> dict:
     """Top1 is the raw agreement count, even when direct controls disagree.
 
     Confidence refers to the first candidate in the reference bank. Unscored
     series never count as a mismatch, even if a partial ranking is available.
     """
-    scores = doc.get("scores") if isinstance(doc, dict) else None
-    if not isinstance(scores, list) or not scores:
+    if not isinstance(doc, dict):
+        raise TypeError("Invalid Dubias report")
+    scores = doc.get("scores", [])
+    skipped = []
+    missing = False
+    plan = doc.get("plan")
+    if doc.get("sent") is True and isinstance(plan, dict) and isinstance(plan.get("fingerprint"), dict):
+        skipped = doc.get("fingerprint_skipped", [])
+        if not isinstance(skipped, list):
+            raise ValueError("Invalid skipped series")
+        skipped = [label(tag) for tag in skipped]
+        missing = plan["fingerprint"].get("available") is False
+        if len(set(skipped)) != len(skipped) or (missing and (scores or skipped)):
+            raise ValueError("Inconsistent skipped series")
+    if not isinstance(scores, list) or not (scores or skipped or missing):
         raise ValueError("Expected a nonempty Dubias scores list")
     if not isinstance(controls, tuple):
         raise TypeError("Expected a tuple of control tags")
     tags = {label(tag) for tag in controls}
     rows = [_row(score) for score in scores]
-    if tags - {row["tag"] for row in rows}:
+    sources = {row["tag"] for row in rows}
+    if doc.get("sent") is True and isinstance(plan, dict) and isinstance(plan.get("fingerprint"), dict):
+        sources = _validate_live(doc, scores, skipped)
+    if tags - sources:
         raise ValueError("Unknown control")
+    if set(skipped).intersection(row["tag"] for row in rows):
+        raise ValueError("Conflicting series")
     if len({(row["tag"], row["model"]) for row in rows}) != len(rows):
         raise ValueError("Duplicate Dubias series")
     predictions: dict[str, set[str]] = {}
@@ -97,6 +148,8 @@ def summarize(doc: dict, controls: tuple[str, ...] = ()) -> dict:
     scored = sum(row["decision"] == "scored" for row in rows)
     return {
         "series": len(rows),
+        "skipped": skipped,
+        "no_reference": missing,
         "scored": scored,
         "top1": sum(row["rank"] == 1 for row in rows),
         "invalid": len(rows) - scored,

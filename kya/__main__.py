@@ -183,6 +183,10 @@ def markdown(data):
             else:
                 note = "Совпадение" if rank == 1 else "Есть расхождение"
             out.append(f"| {row['tag']} | {row['model']} | {row['top'] or '—'} | {rank or '—'} | {note} |")
+        if s["skipped"]:
+            out.append("\nНе запускались после остановки запросов · " + ", ".join(s["skipped"]))
+        if s["no_reference"]:
+            out.append("\nТочного ID в банке нет. Запросов для Dubias не было.")
         out.append("")
     return "\n".join(out)
 
