@@ -40,6 +40,8 @@ def _start(api, model):
             req.update(tool_choice="required", parallel_tool_calls=True)
     other = deepcopy(tools[0])
     other.get("function", other)["name"] = "quote_delivery"
+    if api == "gemini":
+        other["description"] = "Get a delivery quote for an order."
     tools.append(other)
     return req
 

@@ -75,7 +75,7 @@ wheels = [
 
 [[package]]
 name = "kya"
-version = "0.6.0rc2"
+version = "0.7.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "jsonschema" },

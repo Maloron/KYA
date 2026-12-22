@@ -98,6 +98,21 @@ def test_explicit_openai_endpoints_win_over_mode():
     assert [r["api"] for r in draft({"gpt": model}, ["gpt"], as_of=DAY)] == ["responses"]
 
 
+@pytest.mark.parametrize(
+    "name,record",
+    [
+        ("gpt-retired", spec(deprecation_date=DAY)),
+        ("claude-alias-latest", spec("anthropic")),
+        ("gemini-2.5-flash", spec("gemini")),
+        ("gpt-audio", spec()),
+    ],
+)
+def test_manual_draft_also_excludes_old_or_incompatible_models(name, record):
+    key = "gemini/" + name if name.startswith("gemini-") else name
+    with pytest.raises(ValueError):
+        draft({key: record}, [name], as_of=DAY)
+
+
 def test_catalog_validation_rejects_inconsistent_tool_flags():
     model = spec(supports_function_calling=False, supports_parallel_function_calling=True)
     with pytest.raises(ValueError):

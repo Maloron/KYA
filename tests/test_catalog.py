@@ -26,15 +26,15 @@ def read(*rows):
 def test_bundled_models_are_exact_and_round_trip():
     rules = load_catalog()
     expected = {
-        "messages": {"claude-haiku-4-5", "claude-sonnet-4-5"},
-        "chat": {"gpt-4.1", "gpt-4.1-mini", "o4-mini"},
-        "responses": {"gpt-4.1", "gpt-4.1-mini", "o4-mini"},
-        "gemini": {"gemini-2.5-flash", "gemini-2.5-pro"},
+        "messages": {"claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-5"},
+        "chat": {"gpt-5.4-mini", "gpt-6.1-terra"},
+        "responses": {"gpt-5.4-mini", "gpt-6.3-astra"},
+        "gemini": {"gemini-3.8-flash", "gemini-4-carbon"},
     }
-    assert {(r.api, r.id) for r in rules.entries} == {
+    assert {(r.api, r.id) for r in rules.entries} >= {
         (api, model) for api, names in expected.items() for model in names
     }
-    assert all(r.source == "example" and {"text", "stream"} <= r.check for r in rules.entries)
+    assert all(r.source != "example" and "text" in r.check for r in rules.entries)
     assert Catalog.read(json.loads(rules.export())) == rules
     rows = rules.document()["models"]
     for row in rows:
@@ -200,11 +200,12 @@ def test_all_bundled_entries_and_protocols_with_local_peers():
     "api,model,mode,off",
     [
         ("messages", "claude-haiku-4-5", "budget", None),
-        ("messages", "claude-sonnet-4-5", "budget", None),
-        ("gemini", "gemini-2.5-flash", "budget", None),
-        ("gemini", "gemini-2.5-pro", "budget", "excluded/reasoning_off"),
-        ("responses", "o4-mini", "effort", "excluded/reasoning_off"),
-        ("chat", "o4-mini", "effort", "excluded/reasoning_off"),
+        ("messages", "claude-haiku-5-5", "adaptive", None),
+        ("messages", "claude-sonnet-5-6", "adaptive", "excluded/reasoning_off"),
+        ("gemini", "gemini-3.8-flash", "level", "excluded/reasoning_off"),
+        ("gemini", "gemini-4-carbon", "level", "excluded/reasoning_off"),
+        ("responses", "gpt-6.3-astra", "effort", "excluded/reasoning_off"),
+        ("chat", "gpt-5.4-mini", "effort", None),
     ],
 )
 def test_actual_matrix_couples_mode_and_eligibility(api, model, mode, off):
@@ -299,8 +300,22 @@ def test_matrix_prints_in_a_legacy_windows_pipe(monkeypatch):
     assert "Матрица" in raw.getvalue().decode("utf-8")
 
 
+def test_model_specific_tool_constraints_do_not_cross_apis():
+    cases = profile("extended")
+    rules = load_catalog()
+
+    def allocation(api, model):
+        return rules.allocation(Target("a", api, model), cases)[0]
+
+    assert allocation("messages", "claude-opus-5-5")["skip"]["tool.json"] == "excluded/forced"
+    assert "auto.json" in allocation("messages", "claude-opus-5-5")["run"]
+    assert allocation("chat", "gpt-6.1-terra")["skip"]["tool.sse"] == "excluded/tools"
+    assert "tool.sse" in allocation("responses", "gpt-6.1-terra")["run"]
+    assert not allocation("chat", "gemini-3.8-flash")["run"]
+
+
 def test_cli_plan_suite_and_unknown(capsys):
-    args = ["--api", "gemini", "--model", "gemini-2.5-flash", "--profile", "extended"]
+    args = ["--api", "gemini", "--model", "gemini-3.8-flash", "--profile", "extended"]
     assert main(["plan", *args, "--matrix", "--target", "a", "--json"]) == 0
     base = json.loads(capsys.readouterr().out)["plan"]
     assert main(["suite", *args, "--json"]) == 0

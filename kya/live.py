@@ -1,4 +1,4 @@
-"""Opt-in HTTPS runner for synthetic checks. All network access is confined to this module."""
+"""Opt-in HTTPS runner for synthetic checks. Only this module contacts models."""
 
 import getpass
 import http.client
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import core, extended
+from . import baseline, core, extended
 from .catalog import load_catalog
 from .common import label
 from .usage import LIMIT_FIELDS
@@ -45,6 +45,7 @@ def register(sub):
     p.add_argument("--base-url", help="HTTPS-адрес шлюза вместе с версией API")
     p.add_argument("--gateway-auth", choices=("native", "bearer"), default="native")
     p.add_argument("--gateway-model", help="Имя той же модели на шлюзе")
+    p.add_argument("--route-tag", help="Нейтральная метка закреплённого маршрута, например control-a")
     p.add_argument("--stream-profile", choices=("strict", "litellm"), default="strict")
     p.add_argument("--compare", action="store_true", help="Сравнить официальный API и шлюз")
     p.add_argument("--max-calls", type=int, default=1, help="Предел запросов на весь запуск")
@@ -158,6 +159,8 @@ class _Session:
 
 
 def _prepare(args):
+    if args.route_tag is not None and (not args.base_url or not baseline.valid_tag(args.route_tag)):
+        raise SettingsError("Для --route-tag нужны --base-url и короткая нейтральная метка маршрута.")
     if args.base_url == "" or args.gateway_model == "":
         raise SettingsError("Укажите непустой адрес и ID модели или уберите параметр.")
     if not args.base_url and (
@@ -294,6 +297,12 @@ def main(args):
         if args.out and args.out.exists():
             raise SettingsError("Файл уже есть. Укажите новый путь.")
         if args.send:
+            data["run"] = baseline.stamp(args.route_tag, endpoints.get("candidate"))
+            if (
+                args.base_url
+                and endpoints["candidate"].host.rstrip(".") == urlsplit(DEFAULTS[args.api][0]).hostname
+            ):
+                data["run"]["same_endpoint"] = True
             sessions = _sessions(args, endpoints, budget)
         else:
             data["rows"] = []

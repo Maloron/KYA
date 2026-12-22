@@ -1,0 +1,297 @@
+"""Build reusable behavioral evidence from trusted local live reports. Never call a model."""
+
+import hashlib
+import json
+import re
+import sys
+import uuid
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from . import contract, extended, reasoning
+from .common import label
+
+LIVE = "kya.live/1"
+FORMAT = "kya.baseline/1"
+# Bump when scenarios, protocol validation or request parameter semantics change.
+CONTRACT = "kya.checks/1"
+STATES = ("PASS", "FAIL", "INCONCLUSIVE", "SKIPPED")
+MIN_RUNS = 3
+
+
+class EvidenceError(ValueError):
+    """Only fixed messages may be shown. Reports may contain untrusted strings."""
+
+
+def _check(condition, message="Некорректный отчёт или другая версия проверок."):
+    if not condition:
+        raise EvidenceError(message)
+
+
+def valid_tag(tag):
+    try:
+        return bool(re.fullmatch(r"[a-z][a-z0-9-]{0,31}", label(tag)))
+    except ValueError:
+        return False
+
+
+def stamp(tag, gateway):
+    run = {
+        "format": LIVE,
+        "contract": CONTRACT,
+        "id": uuid.uuid4().hex,
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    if tag:
+        # Distinguish aliases and hosts without retaining a key, URL or model alias.
+        identity = [gateway.host.rstrip("."), gateway.port or 443, gateway.path, gateway.model]
+        run["route_tag"] = tag
+        run["route_hash"] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return run
+
+
+def _date(value):
+    dt = datetime.fromisoformat(value)
+    _check(dt.tzinfo is not None and dt <= datetime.now(timezone.utc), "Проверьте время в отчёте.")
+    return dt
+
+
+def _observation(report, target):
+    _check(report.get("sent") is True and "run" in report, "Нужен JSON от live --send новой версии.")
+    run = report["run"]
+    _check(run["format"] == LIVE and run["contract"] == CONTRACT)
+    _check(re.fullmatch(r"[a-f0-9]{32}", run["id"]))
+    api, model = report["api"], label(report["model"])
+    _check(api in contract.APIS)
+    plan = report["plan"]
+    _check(plan["targets"] in (["reference"], ["candidate"], ["reference", "candidate"]))
+    _check(
+        target in plan["targets"], "У отчёта нет нужной стороны. Проверьте источник и параметры запуска."
+    )
+    _check(report["reference"] == ("reference" if len(plan["targets"]) == 2 else None))
+    expected = {(side, name) for side in plan["targets"] for name in plan["scenarios"]}
+    actual = [(row["target"], row["scenario"]) for row in report["rows"]]
+    _check(set(actual) == expected and len(actual) == len(expected))
+    _check(type(report["calls"]) is int and report["calls"] == sum(row["calls"] for row in report["rows"]))
+    _check(0 < report["calls"] <= plan["max_calls"])
+    _check(
+        "candidate" in plan["targets"] or not {"route_tag", "route_hash", "same_endpoint"}.intersection(run)
+    )
+    meta = {"model": model, "api": api, "source": "official" if target == "reference" else "gateway"}
+    if target == "candidate" and "route_tag" in run:
+        _check(valid_tag(run["route_tag"]) and re.fullmatch(r"[a-f0-9]{64}", run["route_hash"]))
+        meta.update(route_tag=run["route_tag"], route_hash=run["route_hash"])
+    info = plan.get("by_target", {}).get(target, {})
+    if "catalog" in plan:
+        _check(info["model"] == model and info["api"] == api)
+    mode = info.get("mode") or ("effort" if api in ("chat", "responses") else "budget")
+    _check(mode == "none" or api in reasoning.MODE_APIS.get(mode, ()))
+    profile = plan.get("stream_profiles", {}).get(target, "strict")
+    _check(
+        profile == "strict"
+        or (profile == "litellm" and api in ("chat", "responses") and target == "candidate")
+    )
+    cases = {s.name: s for s in extended.profile("extended")}
+    checks = {}
+    for row in report["rows"]:
+        if row["target"] != target:
+            continue
+        name, status = row["scenario"], row["status"]
+        case = cases[name]
+        _check(name not in checks and row["api"] == api and row["model"] == model)
+        _check(status in STATES and plan["scenarios"][name] == case.calls)
+        limit = report["limits"][name]
+        _check(type(limit) is int and (limit == -1 if case.rejection else 1 <= limit <= 8192))
+        calls, codes = row["calls"], row["http"]
+        _check(type(calls) is int and 0 <= calls <= case.calls and isinstance(codes, list))
+        _check(len(codes) <= calls and all(type(code) is int and 100 <= code <= 599 for code in codes))
+        _check((calls == 0) == (status == "SKIPPED"))
+        if status != "PASS":
+            _check(isinstance(row["reason"], str) and row["reason"])
+        if status == "FAIL":
+            _check(len(codes) == calls and all(s == 200 for s in codes[:-1]))
+            _check(
+                codes[-1] < 500
+                and not 300 <= codes[-1] < 400
+                and codes[-1] not in (401, 402, 403, 407, 408, 429)
+            )
+        if name in info.get("skip", {}):
+            _check(status == "SKIPPED")
+        if status == "PASS":
+            _check(calls == case.calls and row["reason"] is None)
+            _check(codes in ([400], [422]) if case.rejection else codes == [200] * calls)
+        settings = {"limit": limit}
+        if case.stream:
+            if status != "SKIPPED":
+                _check(row.get("stream_profile", "strict") == profile)
+            settings["profile"] = profile
+        if name.startswith("reasoning."):
+            settings["mode"] = mode
+        checks[name] = {"settings": settings, "status": status}
+    _check(checks and checks.keys() == plan["scenarios"].keys() == report["limits"].keys())
+    return meta, {"id": run["id"], "at": _date(run["at"]).isoformat()}, checks
+
+
+def build(reports, *, gateway_control=False):
+    """All runs must be independent and use the same model, API, cases and settings."""
+    _check(len(reports) >= MIN_RUNS, "Для эталона нужны минимум три отдельных прогона.")
+    runs, scenarios = [], {}
+    source = None
+    for report in reports:
+        meta, run, checks = _observation(report, "candidate" if gateway_control else "reference")
+        if gateway_control:
+            _check("route_tag" in meta, "Для контроля через шлюз нужна метка --route-tag при запуске live.")
+        if source is None:
+            source = meta
+            scenarios = {k: {"settings": v["settings"], "counts": {}} for k, v in checks.items()}
+        _check(meta == source, "Разные источники, модели, API или маршруты.")
+        _check(scenarios.keys() == checks.keys(), "Наборы сценариев различаются.")
+        _check(all(run["id"] != prev["id"] for prev in runs), "Один и тот же прогон указан дважды.")
+        runs.append(run)
+        for name, row in checks.items():
+            entry = scenarios[name]
+            _check(
+                entry["settings"] == row["settings"], "Различаются лимиты, режимы рассуждений или потока."
+            )
+            counts = entry["counts"]
+            counts[row["status"]] = counts.get(row["status"], 0) + 1
+    for entry in scenarios.values():
+        entry["confirmed"] = entry["counts"].get("PASS", 0) == len(runs)
+    return {"format": FORMAT, "contract": CONTRACT, **source, "runs": runs, "scenarios": scenarios}
+
+
+def assess(baseline, report, *, max_age_days=30, routes_verified=False):
+    """Compare only matched checks. Do not copy arbitrary report or baseline fields."""
+    _check(baseline["format"] == FORMAT and baseline["contract"] == CONTRACT)
+    _check(type(max_age_days) is int and 1 <= max_age_days <= 3650)
+    meta, run, checks = _observation(report, "candidate")
+    _check(all(meta[k] == baseline[k] for k in ("model", "api")), "Не совпадают модель или API.")
+    source = baseline["source"]
+    _check(source in ("official", "gateway"))
+    if source == "official":
+        _check("route_tag" not in baseline and "route_hash" not in baseline)
+        _check(not report["run"].get("same_endpoint"), "Указан тот же официальный API, что и в эталоне.")
+    if source == "gateway":
+        _check(valid_tag(baseline["route_tag"]) and re.fullmatch(r"[a-f0-9]{64}", baseline["route_hash"]))
+        _check(valid_tag(meta.get("route_tag")), "Укажите метку маршрута в проверяемом прогоне.")
+        _check(meta["route_tag"] != baseline["route_tag"], "Для сравнения нужны разные маршруты.")
+        if meta["route_hash"] == baseline["route_hash"]:
+            _check(
+                routes_verified is True,
+                "Подключения совпадают. Сверьте фактические маршруты до --routes-verified.",
+            )
+    runs = baseline["runs"]
+    ids = {x["id"] for x in runs}
+    _check(len(ids) == len(runs) >= MIN_RUNS and all(re.fullmatch(r"[a-f0-9]{32}", x) for x in ids))
+    _check(run["id"] not in ids, "Прогон уже использован для эталона.")
+    dates = [_date(x["at"]) for x in runs] + [_date(run["at"])]
+    stale = datetime.now(timezone.utc) - min(dates) > timedelta(days=max_age_days)
+    rows = []
+    known = {s.name for s in extended.profile("extended")}
+    reference = baseline["scenarios"]
+    _check(reference and reference.keys() <= known)
+    for name in sorted(reference.keys() | checks.keys()):
+        entry, observed = reference.get(name), checks.get(name)
+        if name in reference:
+            counts = entry["counts"]
+            _check(counts.keys() <= set(STATES) and all(type(n) is int and n >= 0 for n in counts.values()))
+            _check(sum(counts.values()) == len(runs))
+            _check(entry["confirmed"] is (counts.get("PASS", 0) == len(runs)))
+        status = observed["status"] if observed else None
+        if stale:
+            verdict = "STALE"
+        elif not entry or not entry["confirmed"]:
+            verdict = "NO_EVIDENCE"
+        elif not observed or status == "SKIPPED":
+            verdict = "NOT_TESTED"
+        elif entry["settings"] != observed["settings"]:
+            verdict = "NOT_COMPARABLE"
+        elif status == "INCONCLUSIVE":
+            verdict = "INCONCLUSIVE"
+        else:
+            verdict = "MATCH" if status == "PASS" else "DIFF"
+        rows.append({"scenario": name, "status": status, "verdict": verdict})
+    return {
+        "source": source,
+        "model": meta["model"],
+        "api": meta["api"],
+        "rows": rows,
+        "counts": dict(Counter(r["verdict"] for r in rows)),
+    }
+
+
+def register(sub):
+    p = sub.add_parser("baseline", allow_abbrev=False, help="Собрать эталон из отчётов live")
+    p.add_argument("--report", nargs="+", required=True, type=Path, help="Не менее трёх JSON-отчётов")
+    p.add_argument("--gateway-control", action="store_true", help="Контрольный маршрут вместо прямого API")
+    p.add_argument("--out", required=True, type=Path, help="Новый файл эталона JSON")
+    p = sub.add_parser("assess", allow_abbrev=False, help="Сопоставить результат шлюза с эталоном")
+    p.add_argument("--baseline", type=Path, required=True)
+    p.add_argument(
+        "--routes-verified", action="store_true", help="Подтверждаю разные маршруты за одним адресом"
+    )
+    p.add_argument("--report", type=Path, required=True, help="JSON-отчёт проверяемого шлюза")
+    p.add_argument(
+        "--max-age-days", type=int, default=30, help="Предельный возраст данных, по умолчанию 30 суток"
+    )
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--out", type=Path)
+
+
+def _markdown(result):
+    name = "прямой API" if result["source"] == "official" else "контрольный маршрут шлюза"
+    lines = [
+        f"# KYA · {result['model']} · {result['api']}",
+        "",
+        f"Источник эталона — {name}.",
+        "",
+        "| Сценарий | Шлюз | Сравнение |",
+        "|---|---|---|",
+    ]
+    for row in result["rows"]:
+        lines.append(f"| {row['scenario']} | {row['status'] or '—'} | {row['verdict']} |")
+    return "\n".join(lines)
+
+
+def main(args, load):
+    try:
+        if args.command == "baseline":
+            result = build([load(p) for p in args.report], gateway_control=args.gateway_control)
+            text = json.dumps(result, indent=2)
+        else:
+            result = assess(
+                load(args.baseline),
+                load(args.report),
+                max_age_days=args.max_age_days,
+                routes_verified=args.routes_verified,
+            )
+            text = json.dumps(result, indent=2) if args.json else _markdown(result)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("x", encoding="utf-8") as f:
+                f.write(text + "\n")
+        else:
+            print(text)
+        if args.command == "baseline":
+            confirmed = sum(r["confirmed"] for r in result["scenarios"].values())
+            source = "прямой API" if result["source"] == "official" else "контрольный маршрут шлюза"
+            print(f"Источник — {source}. Подтверждено {confirmed} из {len(result['scenarios'])} сценариев.")
+            return 0 if confirmed else 1
+        return 0 if set(result["counts"]) == {"MATCH"} else 1
+    except EvidenceError as exc:
+        print(str(exc), file=sys.stderr)
+    except FileExistsError:
+        print("Файл уже есть. Укажите другой путь.", file=sys.stderr)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+        AttributeError,
+        RecursionError,
+        OverflowError,
+    ):
+        print("Проверьте форматы отчётов, путь и версию KYA.", file=sys.stderr)
+    return 2

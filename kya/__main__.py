@@ -1,4 +1,4 @@
-"""Only the explicit live command can send requests."""
+"""Only live --send calls models. sync --fetch reads the public catalog."""
 
 import argparse
 import json
@@ -269,12 +269,18 @@ def main(argv=None):
             p.add_argument("--control", action="append", default=[], metavar="TAG")
         p.add_argument("--json", action="store_true", help="Результат в JSON")
         p.add_argument("--out", type=Path, help="Создать новый файл результата")
-    from . import live
+    from . import baseline, live, sync
 
+    baseline.register(sub)
     live.register(sub)
+    sync.register(sub)
     args = cli.parse_args(argv)
     if args.command == "live":
         return live.main(args)
+    if args.command == "sync":
+        return sync.main(args)
+    if args.command in ("baseline", "assess"):
+        return baseline.main(args, load)
     try:
         data = {}
         if args.command in ("matrix", "draft", "discover"):

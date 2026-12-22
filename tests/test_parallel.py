@@ -60,6 +60,8 @@ def test_two_tools_bind_in_call_order_and_keep_full_history(api, reverse):
     if api == "gemini":
         assert "model" not in initial
         assert [f["name"] for f in initial["tools"][0]["functionDeclarations"]] == names
+        descriptions = [f["description"] for f in initial["tools"][0]["functionDeclarations"]]
+        assert all(descriptions) and len(set(descriptions)) == 2
         assert initial["toolConfig"]["functionCallingConfig"] == {
             "mode": "ANY",
             "allowedFunctionNames": names,

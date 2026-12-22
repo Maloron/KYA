@@ -1,0 +1,49 @@
+name: Проверка каталога моделей
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Подготовить черновик и сравнить с текущим каталогом
+        run: |
+          python -m pip install .
+          python -m kya sync --fetch --out candidate.json --json > review.json
+          python -m kya matrix --diff candidate.json --out additions.md
+      - name: Показать сводку без данных из внешнего каталога
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+
+          review = json.loads(Path("review.json").read_text(encoding="utf-8"))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print("### Изменения по парам модели и API", file=summary)
+              print(f"- Новых пар — {len(review['added'])}", file=summary)
+              print(f"- Изменений — {len(review['changed'])}", file=summary)
+              print(f"- Отсутствуют в источнике — {len(review['missing'])}", file=summary)
+              print(f"- Отклонено записей — {sum(review['rejected'].values())}", file=summary)
+              print("\nНовые пары перечислены в `additions.md`. Расхождения и пропуски см. в `review.json`.", file=summary)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: model-catalog-review
+          path: |
+            candidate.json
+            review.json
+            additions.md
+          if-no-files-found: error
+          retention-days: 14

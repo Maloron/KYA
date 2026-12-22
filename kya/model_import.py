@@ -1,6 +1,7 @@
 """Discover and draft native models from an in-memory LiteLLM snapshot."""
 
 import re
+from collections import Counter
 from datetime import date, datetime
 
 from .catalog import Catalog, Entry
@@ -23,6 +24,11 @@ _FAMILIES = {
     "gemini": r"gemini/gemini-.+",
     "openai": r"gpt-.+|(?:o1|o3|o4-mini)(?:-.+)?",
 }
+# https://aistudio.google.com/docs/deprecations — these endpoints forward to
+# a different model, even when the snapshot has no shutdown date.
+_REDIRECTED = {"gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.7-flash"}
+_SPECIALIZED = re.compile(r"(?:^|-)(?:audio|realtime|tts|gemma|robotics|search)(?:-|$)")
+_PUBLIC_ID = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*")
 
 
 def _snapshot(snapshot, as_of):
@@ -61,16 +67,21 @@ def _native(models, model_id):
 def _apis(model):
     provider = model["litellm_provider"]
     mode = model.get("mode")
-    for key in ("supported_input_modalities", "supported_output_modalities"):
+    for key in ("supported_modalities", "supported_input_modalities", "supported_output_modalities"):
         kinds = model.get(key, ["text"])
         if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds) or "text" not in kinds:
             raise ValueError("Expected text input and output")
-    if provider == "openai":
-        if "supported_endpoints" in model:
-            endpoints = model["supported_endpoints"]
-            if not isinstance(endpoints, list) or not all(isinstance(item, str) for item in endpoints):
-                raise ValueError("Invalid LiteLLM endpoints")
+    if "supported_endpoints" in model:
+        endpoints = model["supported_endpoints"]
+        if not isinstance(endpoints, list) or not all(isinstance(item, str) for item in endpoints):
+            raise ValueError("Invalid LiteLLM endpoints")
+        if provider == "openai":
             return [api for path, api in _ENDPOINTS.items() if path in endpoints]
+        # A chat-mode record can still be limited to Realtime or Interactions.
+        native = "/v1/messages" if provider == "anthropic" else "/v1beta/models/{model}:generateContent"
+        if "/v1/chat/completions" not in endpoints and native not in endpoints:
+            return []
+    if provider == "openai":
         return [mode] if mode in ("chat", "responses") else []
     if mode != "chat":
         return []
@@ -111,10 +122,24 @@ def _features(model):
     return check, exclude, mode
 
 
+class _Excluded(ValueError):
+    """Only fixed counters may reach a report."""
+
+
 def _model_rows(models, model_id, day):
-    if "/" in label(model_id) or ":" in model_id:
+    if not _PUBLIC_ID.fullmatch(label(model_id)):
         raise ValueError("Expected a public model ID")
     model = _native(models, model_id)
+    if model_id in _REDIRECTED or model_id.endswith("-latest"):
+        raise _Excluded("alias")
+    if model.get("mode") not in ("chat", "responses") or _SPECIALIZED.search(model_id):
+        raise _Excluded("out_of_scope")
+    if "deprecation_date" in model:
+        value = model["deprecation_date"]
+        if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+            raise ValueError("Invalid deprecation date")
+        if value <= day:
+            raise _Excluded("deprecated")
     apis = _apis(model)
     if not apis:
         raise ValueError("No compatible LiteLLM API")
@@ -148,15 +173,18 @@ def draft(snapshot, ids, *, as_of=None) -> list[dict]:
     return [row for model_id in ids for row in _model_rows(models, model_id, day)]
 
 
-def discover(snapshot, catalog: Catalog, *, as_of=None) -> list[dict]:
-    """List new exact model/API pairs for review without changing the catalog.
+def native_pair(model_id, api):
+    """Only these public model/API pairs have corresponding native snapshots."""
+    provider = {"chat": "openai", "responses": "openai", "messages": "anthropic", "gemini": "gemini"}[api]
+    key = f"gemini/{model_id}" if provider == "gemini" else model_id
+    return bool(re.fullmatch(_FAMILIES[provider], key) and _PUBLIC_ID.fullmatch(model_id))
 
-    A family filter limits discovery only. Each candidate must independently
-    pass the same native-provider and capability validation as an explicit draft.
-    """
+
+def project(snapshot, *, as_of=None):
+    """Project native text models only. Never copy unvalidated fields to a report."""
     models, day = _snapshot(snapshot, as_of)
-    known = {(entry.id, entry.api) for entry in catalog.entries}
-    candidates = set()
+    candidates = []
+    rejected = Counter()
     has_models = False
     for key, model in models.items():
         if not isinstance(key, str) or not isinstance(model, dict):
@@ -168,11 +196,24 @@ def discover(snapshot, catalog: Catalog, *, as_of=None) -> list[dict]:
         pattern = _FAMILIES.get(provider)
         if not pattern or not re.fullmatch(pattern, key):
             continue
+        model_id = key.removeprefix("gemini/")
         try:
-            rows = _model_rows(models, key.removeprefix("gemini/"), day)
-        except ValueError:
+            rows = _model_rows(models, model_id, day)
+        except _Excluded as exc:
+            rejected[str(exc)] += 1
             continue
-        candidates.update((row["id"], row["api"]) for row in rows)
+        except (ValueError, TypeError):
+            rejected["invalid_or_unsupported"] += 1
+            continue
+        candidates.extend(rows)
     if not has_models:
         raise ValueError("Expected a mapping of LiteLLM models")
+    return candidates, day, dict(rejected)
+
+
+def discover(snapshot, catalog: Catalog, *, as_of=None) -> list[dict]:
+    """List new exact model/API pairs for review without changing the catalog."""
+    rows, day, _ = project(snapshot, as_of=as_of)
+    known = {(entry.id, entry.api) for entry in catalog.entries}
+    candidates = {(row["id"], row["api"]) for row in rows}
     return [{"id": name, "api": api, "as_of": day} for name, api in sorted(candidates - known)]

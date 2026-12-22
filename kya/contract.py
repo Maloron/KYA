@@ -87,7 +87,17 @@ def start(api: str, model: str) -> dict:
     # The Gemini model belongs in the URL, not in the JSON body.
     return {
         "contents": [{"role": "user", "parts": [{"text": TASK}]}],
-        "tools": [{"functionDeclarations": [{"name": TOOL, "parametersJsonSchema": schema}]}],
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": TOOL,
+                        "description": "Look up an order by ID and delivery option.",
+                        "parametersJsonSchema": schema,
+                    }
+                ]
+            }
+        ],
         "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [TOOL]}},
     }
 
