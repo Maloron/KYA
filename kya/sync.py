@@ -59,14 +59,19 @@ def review(base, raw, *, as_of=None):
     changes = {"added": [], "changed": [], "missing": []}
     for item in matrix_report.diff(base.document(), {"models": rows}):
         pair = {"id": item["id"], "api": item["api"]}
+        existing = pairs.get((item["id"], item["api"]))
         if item["kind"] == "removed":
-            if model_import.native_pair(item["id"], item["api"]):
+            if existing.chat_policy != "gateway_only" and model_import.native_pair(item["id"], item["api"]):
                 changes["missing"].append(pair)
             continue
         fields = item["fields"]
+        # Native snapshots cannot describe our per-request controls. A new
+        # native endpoint for a gateway-only pair is worth reporting, though.
+        if existing and existing.chat_policy != "gateway_only":
+            fields.pop("chat_policy", None)
         for key in ("as_of", "source"):
             fields.pop(key, None)
-        if item["kind"] == "changed" and pairs[item["id"], item["api"]].source != "litellm":
+        if existing and existing.source != "litellm":
             fields = {k: v for k, v in fields.items() if v["after"] not in ("unknown", "none")}
         if fields:
             changes[item["kind"]].append({**pair, "fields": fields})

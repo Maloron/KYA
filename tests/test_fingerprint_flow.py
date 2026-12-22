@@ -164,6 +164,33 @@ def test_no_implicit_dubias_when_all_checks_excluded(spy):
     assert not spy.calls
 
 
+def test_gateway_probe_does_not_contact_skipped_native_api_for_dubias(spy, capsys):
+    reports = []
+    for _ in range(3):
+        assert (
+            cli(
+                *GATEWAY,
+                "--compare",
+                "--model",
+                "gpt-5.4-pro",
+                "--matrix",
+                "--gateway-chat",
+                "--send",
+                "--max-calls",
+                "4",
+            )
+            == 0
+        )
+        data = output(capsys)
+        assert data["plan"]["fingerprint"]["max_calls"] == 3 and data["calls"] == 4
+        assert dubias.summarize(data, ("lab",))["scored"] == 1
+        reports.append(data)
+    assert len(spy.calls) == 12 and {name for name, *_ in spy.calls} == {"candidate"}
+    assert baseline.build(reports, gateway_control=True)["scenarios"]["text.json"]["confirmed"]
+    with pytest.raises(ValueError):
+        baseline.build(reports)
+
+
 def test_scorer_outage_keeps_api_report(spy, capsys):
     spy.broken = True
     assert cli("--send", "--max-calls", "4") == 1

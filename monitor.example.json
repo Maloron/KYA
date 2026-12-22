@@ -1,0 +1,41 @@
+{
+  "daily_budget_usd": "1.00",
+  "daily_calls": 450,
+  "targets": [
+    {
+      "id": "sample-chat",
+      "api": "chat",
+      "model": "sample-model",
+      "base_url": "https://provider.example/v1",
+      "key_env": "KYA_MONITOR_KEY_SAMPLE",
+      "case": "text.sse",
+      "interval_sec": 300,
+      "timeout_sec": 30,
+      "max_ttft_ms": 2000,
+      "max_total_ms": 10000,
+      "reserve_usd_per_call": "0.001"
+    },
+    {
+      "id": "sample-speed",
+      "api": "chat",
+      "model": "sample-model",
+      "base_url": "https://provider.example/v1",
+      "key_env": "KYA_MONITOR_KEY_SAMPLE",
+      "case": "speed.sse",
+      "interval_sec": 3600,
+      "include_usage": true,
+      "max_tokens": 512,
+      "reserve_usd_per_call": "0.01"
+    },
+    {
+      "id": "sample-tools",
+      "api": "chat",
+      "model": "sample-model",
+      "base_url": "https://provider.example/v1",
+      "key_env": "KYA_MONITOR_KEY_SAMPLE",
+      "case": "tool.sse",
+      "interval_sec": 1800,
+      "reserve_usd_per_call": "0.002"
+    }
+  ]
+}

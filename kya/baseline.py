@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import contract, extended, reasoning
+from .catalog import uses_tools
 from .common import label
+from .core import active_targets
 
 LIVE = "kya.live/1"
 FORMAT = "kya.baseline/1"
@@ -69,6 +71,7 @@ def _observation(report, target):
     _check(
         target in plan["targets"], "У отчёта нет нужной стороны. Проверьте источник и параметры запуска."
     )
+    _check(target in active_targets(plan), "Матрица пропустила все сценарии этой стороны.")
     _check(report["reference"] == ("reference" if len(plan["targets"]) == 2 else None))
     expected = {(side, name) for side in plan["targets"] for name in plan["scenarios"]}
     actual = [(row["target"], row["scenario"]) for row in report["rows"]]
@@ -78,9 +81,10 @@ def _observation(report, target):
     if "fingerprint" in plan:
         fp = plan["fingerprint"]
         extra_limit = fp["max_calls"]
-        _check(extra_limit == (3 * len(plan["targets"]) if fp["available"] else 0))
+        active = active_targets(plan)
+        _check(extra_limit == (3 * len(active) if fp["available"] else 0))
         series = report.get("scores", [])
-        _check(isinstance(series, list) and len(series) <= len(plan["targets"]))
+        _check(isinstance(series, list) and len(series) <= len(active))
         for sample in series:
             codes = sample["statuses"]
             _check(sample["model"] == fp["model"] and isinstance(codes, list) and 1 <= len(codes) <= 3)
@@ -141,6 +145,9 @@ def _observation(report, target):
             settings["profile"] = profile
         if name.startswith("reasoning."):
             settings["mode"] = mode
+        if info.get("chat_policy") == "tools_effort_none" and uses_tools(name):
+            _check(api == "chat")
+            settings["reasoning_effort"] = "none"
         checks[name] = {"settings": settings, "status": status}
     _check(checks and checks.keys() == plan["scenarios"].keys() == report["limits"].keys())
     return meta, {"id": run["id"], "at": _date(run["at"]).isoformat()}, checks

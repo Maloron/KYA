@@ -119,6 +119,49 @@ def test_default_is_an_offline_plan_without_credentials(wire, capsys):
     assert not wire.calls
 
 
+@pytest.mark.parametrize(
+    "model,case",
+    [("gpt-5.3-codex", "text.json"), ("gpt-5.4-pro", "text.sse"), ("gpt-6-astra", "no_tool.json")],
+)
+def test_gateway_only_probe_needs_no_official_key_or_budget(wire, capsys, model, case):
+    os.environ["KYA_GATEWAY_KEY"] = AUTH["KYA_GATEWAY_KEY"]
+    options = (*COMPARE, "--model", model, "--matrix", "--case", case, "--gateway-model", "public-alias")
+    assert cli(*options, "--send") == 2
+    assert not wire.calls
+    capsys.readouterr()
+    assert cli(*options, "--gateway-chat", "--json", "--send") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["calls"] == result["plan"]["max_calls"] == len(wire.calls) == 1
+    assert wire.calls[0].host == "gateway.example" and wire.calls[0].body["model"] == "public-alias"
+    assert "reasoning_effort" not in wire.calls[0].body
+    ref, gateway = result["rows"]
+    assert ref["status"] == "SKIPPED" and not ref["http"]
+    assert gateway["status"] == "PASS" and gateway["comparison"] == "NOT_COMPARABLE"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--matrix",),
+        COMPARE,
+        ("--matrix", "--base-url", "https://api.openai.com/v1"),
+        ("--matrix", *COMPARE, "--api", "responses"),
+    ],
+)
+def test_gateway_chat_needs_matrix_and_separate_chat_gateway(wire, flags):
+    assert cli(*flags, "--gateway-chat") == 2
+    assert not wire.calls
+
+
+def test_matrix_compare_sends_matching_effort_and_keeps_default_mode(wire):
+    os.environ.update(AUTH)
+    options = (*COMPARE, "--model", "gpt-6-sol", "--case", "no_tool.sse", "--max-calls", "2", "--send")
+    assert cli(*options, "--matrix") == 0
+    assert cli(*options) == 0
+    assert [r.body.get("reasoning_effort") for r in wire.calls] == ["none", "none", None, None]
+    assert all(r.body["tool_choice"] == "none" for r in wire.calls)
+
+
 @pytest.mark.parametrize("profile", ["basic", "extended"])
 def test_comparison_plan_needs_no_key_or_confirmation(profile, wire, capsys, monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)

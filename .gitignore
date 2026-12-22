@@ -15,9 +15,17 @@ secrets.*
 __pycache__/
 *.py[cod]
 *.sqlite*
+*.db
+*.db-*
 *.log
 *.json
 !kya/models.json
+!monitor.example.json
+!economy.example.json
+!statement.example.json
+!counts.o200k.example.json
+!counts.cl100k.example.json
+*.tiktoken
 *.jsonl
 *.pem
 *.key

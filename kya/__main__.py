@@ -1,4 +1,4 @@
-"""Only live --send calls models. sync --fetch reads the public catalog."""
+"""Only live or monitor with --send call models. sync --fetch reads the public catalog."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import catalog, contract, core, demo, dubias, extended
 from .common import parse_json
+from .matrix_report import chat_note
 
 _TITLES = {
     "text": "Текст",
@@ -46,14 +47,16 @@ def collect(args):
         return {
             **result,
             "plan": core.plan(
-                (core.Target(n, args.api, args.model) for n in args.target), cases, catalog=models
+                (core.Target(n, args.api, args.model, gateway_chat=args.gateway_chat) for n in args.target),
+                cases,
+                catalog=models,
             ),
         }
     if args.command == "suite":
-        if args.api is not None or args.model is not None or models is not None:
+        if args.api is not None or args.model is not None or models is not None or args.gateway_chat:
             if not args.api or not args.model:
                 raise ValueError("specify both API and model")
-            targets = [core.Target(args.api, args.api, args.model)]
+            targets = [core.Target(args.api, args.api, args.model, gateway_chat=args.gateway_chat)]
             models = models or catalog.load_catalog()
         else:
             targets = [core.Target(api, api, "offline-example") for api in contract.APIS]
@@ -84,6 +87,8 @@ def _selection(plan):
         out.append(f"**{name}** · `{info['model']}` · {info['api']}")
         if info["source"]:
             out.append(f"Источник · {info['source']} · {info['as_of']} · режим {info['mode']}")
+        if note := chat_note(info):
+            out.append(f"Chat · {note}")
         out.append(
             f"В плане {len(info['run'])}, пропущено {len(info['skip'])}, до {info['max_calls']} вызовов."
         )
@@ -252,6 +257,9 @@ def main(argv=None):
         if cmd in ("plan", "suite"):
             p.add_argument("--profile", choices=extended.PROFILES, default="basic")
             p.add_argument("--matrix", action="store_true", help="Применить встроенную матрицу")
+            p.add_argument(
+                "--gateway-chat", action="store_true", help="Включить пробы совместимости Chat на шлюзе"
+            )
             p.add_argument("--api", choices=contract.APIS, required=cmd == "plan")
             p.add_argument("--model", required=cmd == "plan")
         if cmd == "verify":
@@ -273,12 +281,15 @@ def main(argv=None):
             p.add_argument("--control", action="append", default=[], metavar="TAG")
         p.add_argument("--json", action="store_true", help="Результат в JSON")
         p.add_argument("--out", type=Path, help="Создать новый файл результата")
-    from . import baseline, live, sync
+    from . import baseline, live, monitor, sync
 
     baseline.register(sub)
     live.register(sub)
+    monitor.register(sub)
     sync.register(sub)
     args = cli.parse_args(argv)
+    if args.command in ("monitor", "history", "reconcile"):
+        return monitor.main(args, load)
     if args.command == "live":
         return live.main(args)
     if args.command == "sync":

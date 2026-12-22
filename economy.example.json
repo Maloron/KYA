@@ -1,0 +1,32 @@
+{
+  "daily_budget_usd": "3.00",
+  "daily_calls": 200,
+  "targets": [
+    {
+      "id": "sample-cache",
+      "api": "messages",
+      "model": "sample-messages-model",
+      "base_url": "https://provider.example/v1",
+      "key_env": "KYA_MONITOR_KEY_SAMPLE",
+      "case": "cache.json",
+      "interval_sec": 3600,
+      "gap_sec": 2,
+      "prefix_words": 4096,
+      "tariff": {"input": "2", "read": "0.2", "write": "2.5", "write_1h": "4", "output": "10"},
+      "reserve_usd_per_call": "0.02"
+    },
+    {
+      "id": "sample-tokens",
+      "api": "chat",
+      "model": "sample-chat-model",
+      "base_url": "https://provider.example/v1",
+      "key_env": "KYA_MONITOR_KEY_SAMPLE",
+      "case": "tokens.json",
+      "interval_sec": 3600,
+      "max_tokens": 512,
+      "tokenizer": {"kind": "reference", "path": "counts.o200k.example.json"},
+      "tariff": {"input": "2", "read": "0.2", "output": "10"},
+      "reserve_usd_per_call": "0.01"
+    }
+  ]
+}

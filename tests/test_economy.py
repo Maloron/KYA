@@ -1,0 +1,494 @@
+"""End-to-end offline evidence, from synthetic calls to read-only statement reconciliation."""
+
+import json
+import os
+import socket
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from kya import core, economy, live, monitor, monitor_store
+from kya.__main__ import main
+from kya.monitor_config import parse
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "economy.example.json"
+CLOCK = 3600 * 24 * 42
+ORIGINAL_POST = live._post
+
+
+def config(*, scenario="cache.json", api="chat"):
+    settings = json.loads(EXAMPLE.read_text())
+    target = settings["targets"][int(scenario == "tokens.json")]
+    target.update(id="alpha", api=api)
+    settings["targets"] = [target]
+    return settings
+
+
+@pytest.fixture
+def runner(tmp_path, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected network, timer or API")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(live, "_post", forbidden)
+    monkeypatch.setattr(os, "environ", {})
+    clock = SimpleNamespace(now=CLOCK, sleep=forbidden)
+    clock.monotonic = clock.time = lambda: clock.now
+    monkeypatch.setattr(monitor, "time", clock)
+    file = tmp_path / "settings.json"
+    db = tmp_path / "evidence.sqlite"
+    for path in ROOT.glob("counts.*.example.json"):
+        (tmp_path / path.name).write_bytes(path.read_bytes())
+
+    def run(command, *args, doc=None, code=0):
+        argv = [command, "--db", str(db), *args]
+        if doc is not None:
+            file.write_text(json.dumps(doc), encoding="utf-8")
+            argv.extend(["--statement" if command == "reconcile" else "--config", str(file)])
+        assert main(argv) == code
+        out, err = capsys.readouterr()
+        for marker in (
+            "fixture-key",
+            "private-id",
+            "KYA_OK",
+            "Synthetic counting test",
+            " green green",
+            " red red",
+            "provider.example",
+            "KYA_MONITOR_KEY_SAMPLE",
+            "private-error",
+        ):
+            assert marker not in out + err
+            if db.exists():
+                assert marker.encode() not in db.read_bytes()
+        return [json.loads(row) for row in out.splitlines()]
+
+    run.db = db
+    run.clock = clock
+    return run
+
+
+@pytest.mark.parametrize("api", live.DEFAULTS)
+def test_cache_synthetic_by_phase_and_counters(runner, api):
+    doc = config(api=api)
+    plan = runner("monitor", doc=doc)[0]
+    assert plan["planned_calls"] == 96 and not runner.db.exists()
+    result = runner("monitor", "--simulate", doc=doc)[0]
+    assert result["outcome"] == "ok" and result["calls"] == 4
+    assert result["economics"]["cache_status"] == "reuse"
+    assert result["economics"]["priced"] == 4
+    report = runner("history", "--tail", "2")[0]["targets"][0]["economics"]
+    assert report["cache"]["hits"] == 2 and report["cache"]["valid_usage"] == 4
+    assert report["cache"]["hit_rate_pct"] == 50
+    assert report["warm"]["hits"] == report["warm"]["successful"] == 2
+    assert report["warm"]["read_tokens"] == 8192 and report["warm"]["input_tokens"] == 8256
+    assert report["warm"]["read_share_pct"] == pytest.approx(100 * 8192 / 8256)
+    assert report["initial"]["hits"] == report["control"]["hits"] == 0
+    assert report["latest"]["rows"][0]["stage"] == "first"
+    if api == "messages":
+        assert report["cache"]["write_tokens"] == 8192
+        assert report["expected_usd"] == "0.0225344"
+
+
+@pytest.mark.parametrize("api", live.DEFAULTS)
+def test_reference_deltas_and_no_template_false_positive(runner, api):
+    doc = config(scenario="tokens.json", api=api)
+    plan = runner("monitor", doc=doc)[0]
+    assert plan["targets"][0]["counts"] == [30, 543, 2079, 159]
+    res = runner("monitor", "--simulate", doc=doc)[0]
+    assert res["calls"] == 3
+    audit = res["economics"]["counts"]
+    assert audit["input_signal"] == audit["output_signal"] == "no_excess"
+    assert [r["delta"] for r in audit["input_steps"]] == [0, 0]
+    assert [r["local"] for r in audit["output_checks"]] == [159] * 3
+
+
+@pytest.mark.parametrize("api", live.DEFAULTS)
+def test_same_prefix_and_intervals_with_independent_control(runner, monkeypatch, api):
+    doc = config(api=api)
+    p = parse(doc).probes[0]
+    monkeypatch.setenv(p.endpoint.env, "fixture-key")
+    sent = []
+
+    def respond(req, *args, **kwargs):
+        body = req.body
+        if api == "messages":
+            head, tail = body["messages"][0]["content"]
+            assert head["cache_control"] == {"type": "ephemeral", "ttl": "5m"}
+            assert "cache_control" not in tail
+            sent.append(head["text"])
+        elif api == "gemini":
+            sent.append(body["contents"][0]["parts"][0]["text"].split("\nEnd of sample")[0])
+        else:
+            sent.append(
+                body["messages" if api == "chat" else "input"][0]["content"].split("\nEnd of sample")[0]
+            )
+        return economy.synthetic(p, req)
+
+    monkeypatch.setattr(live, "_post", respond)
+    runner.clock.sleep = lambda seconds: setattr(runner.clock, "now", runner.clock.now + seconds)
+    r = runner("monitor", "--send", doc=doc)[0]["economics"]
+    assert [x["gap_ms"] for x in r["rows"]] == [None, 2000, 2000, 2000]
+    assert sent[0] == sent[1] == sent[2] and sent[3] != sent[0]
+    assert all(text.count(" green") == 4096 for text in sent)
+    runner.clock.now += 3600
+    runner("monitor", "--send", doc=doc)
+    assert sent[4] != sent[0]
+
+
+def mock_chat(monkeypatch, doc, modify):
+    monkeypatch.setenv("KYA_MONITOR_KEY_SAMPLE", "fixture-key")
+    p = parse(doc, directory=ROOT).probes[0]
+
+    def respond(req, *args, **kwargs):
+        body = json.loads(economy.synthetic(p, req).body)
+        body["id"] = f"private-id-{req.turn}"
+        modify(req.turn, body)
+        return core.Reply(200, "application/json", json.dumps(body))
+
+    monkeypatch.setattr(live, "_post", respond)
+
+
+def test_overreporting_persists_but_never_turns_into_downtime(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+
+    def inflate(turn, reply):
+        usage = reply["usage"]
+        usage["prompt_tokens"] += turn * 100
+        usage["completion_tokens"] += 30
+        usage["total_tokens"] += turn * 100 + 30
+
+    mock_chat(monkeypatch, doc, inflate)
+    for count in (1, 2):
+        result = runner("monitor", "--send", doc=doc)[0]
+        assert result["state"] == "healthy" and result["outcome"] == "ok"
+        checks = result["economics"]["counts"]
+        assert checks["input_signal"] == checks["output_signal"] == "suspected_excess"
+        assert len(result["events"]) == count - 1
+        runner.clock.now += 3600
+    assert result["events"][0]["state"] == "usage_excess"
+    mock_chat(monkeypatch, doc, lambda *a: None)
+    for count in (1, 2):
+        result = runner("monitor", "--send", doc=doc)[0]
+        assert len(result["events"]) == count - 1
+        runner.clock.now += 3600
+    assert result["events"][0]["state"] == "clear"
+
+
+def test_hidden_reasoning_and_missing_breakdown(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+
+    def modify(turn, reply):
+        u = reply["usage"]
+        u["completion_tokens"] += 100
+        u["total_tokens"] += 100
+        if turn == 1:
+            u["completion_tokens_details"]["reasoning_tokens"] = 100
+        else:
+            del u["completion_tokens_details"]
+
+    mock_chat(monkeypatch, doc, modify)
+    row = runner("monitor", "--send", doc=doc)[0]["economics"]
+    assert row["counts"]["output_signal"] == "unknown"
+    assert len(row["counts"]["output_checks"]) == 1
+    assert row["counts"]["output_checks"][0]["delta"] == 0
+
+
+def test_cache_missing_invalid_or_control_hit(runner, monkeypatch):
+    doc = config()
+    doc["targets"][0]["gap_sec"] = 0
+
+    def modify(turn, reply):
+        if turn == 1:
+            del reply["usage"]
+        if turn == 2:
+            reply["usage"]["prompt_tokens"] = -1
+        if turn == 3:
+            del reply["usage"]["prompt_tokens_details"]
+
+    mock_chat(monkeypatch, doc, modify)
+    row = runner("monitor", "--send", doc=doc)[0]["economics"]
+    assert row["signal"] == "invalid_usage" and row["cache_status"] == "unknown"
+    assert row["priced"] == 1
+    stats = runner("history")[0]["targets"][0]["economics"]
+    assert stats["cache"]["successful"] == 4 and stats["cache"]["valid_usage"] == 2
+    assert stats["cache"]["invalid_usage"] == stats["cache"]["missing_usage"] == 1
+    assert stats["warm"]["hit_rate_pct"] is None
+    assert stats["cache"]["lower_bound"]
+    runner.clock.now += 3600
+
+    def control_hit(turn, reply):
+        if turn == 4:
+            reply["usage"]["prompt_tokens_details"]["cached_tokens"] = 3
+
+    mock_chat(monkeypatch, doc, control_hit)
+    assert runner("monitor", "--send", doc=doc)[0]["economics"]["cache_status"] == "control_hit"
+
+
+def test_partial_series_not_retried_and_budget_released(runner, monkeypatch):
+    monkeypatch.setenv("KYA_MONITOR_KEY_SAMPLE", "fixture-key")
+    monkeypatch.setattr(live, "_post", lambda *a, **k: core.Reply(429, "application/json", "private-error"))
+    row = runner("monitor", "--send", doc=config())[0]
+    assert row["calls"] == 1 and row["outcome"] == "quota"
+    assert row["economics"]["cache_status"] == "unknown"
+    assert runner("history")[0]["daily_reserve_usd"] == "0.020000"
+
+
+def test_reconcile_from_database_and_nonmatching_records(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+    mock_chat(monkeypatch, doc, lambda *a: None)
+    row = runner("monitor", "--send", doc=doc)[0]
+    statement = {
+        "target": "alpha",
+        "mode": "send",
+        "first_sample": row["sample"],
+        "last_sample": row["sample"],
+        "rows": [
+            {"request_id": f"private-id-{i}", "amount_usd": item["expected_usd"]}
+            for i, item in enumerate(row["economics"]["rows"], 1)
+        ],
+    }
+    result = runner("reconcile", doc=statement)[0]
+    assert result["matched"] == 3 and result["status"] == "match"
+    assert result["expected_usd"] == "0.010122" and result["delta_usd"] == "0"
+    assert all(len(r["request_hash"]) == 64 for r in result["rows"])
+    runner("reconcile", doc=dict(statement, mode="simulate"), code=2)
+    runner("reconcile", doc=dict(statement, first_sample=0), code=2)
+    runner("reconcile", doc=dict(statement, target="other"), code=2)
+    statement["rows"][0]["amount_usd"] = "0.1"
+    assert runner("reconcile", doc=statement, code=1)[0]["counts"]["over"] == 1
+    statement["rows"].append(statement["rows"][0])
+    result = runner("reconcile", doc=statement, code=1)[0]
+    assert result["status"] == "incomplete" and result["matched"] == 2
+    assert result["counts"]["duplicate_bill"] == 1
+
+
+def test_migration_of_p0_db_keeps_history_and_budget(runner):
+    with closing(sqlite3.connect(runner.db)) as db, db:
+        for sql in monitor_store._SCHEMA:
+            db.execute(sql)
+        db.execute("INSERT INTO kya_monitor VALUES ('simulate',1)")
+        db.execute("INSERT INTO daily VALUES (42,200,3000000,1,100)")
+    assert runner("history")[0]["daily_calls_reserved"] == 1
+    runner("monitor", "--simulate", doc=config())
+    assert runner("history")[0]["daily_calls_reserved"] == 5
+    with closing(sqlite3.connect(runner.db)) as db:
+        assert db.execute("SELECT version FROM kya_monitor").fetchone()[0] == 2
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"prefix_words": 5},
+        {"gap_sec": -1},
+        {"gap_sec": True},
+        {"tokenizer": {}},
+        {"id_source": "Authorization"},
+        {"tariff": {"input": 1, "output": "5"}},
+        {"case": "tokens.json"},
+        {"case": "tool.json"},
+    ],
+)
+def test_bad_plan_cannot_create_db(runner, bad):
+    doc = config()
+    doc["targets"][0].update(bad)
+    runner("monitor", "--simulate", doc=doc, code=2)
+    assert not runner.db.exists()
+
+
+def test_cross_sample_id_reuse_cannot_confirm_two_statements(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+    mock_chat(monkeypatch, doc, lambda *a: None)
+    for _ in range(2):
+        sample = runner("monitor", "--send", doc=doc)[0]
+        runner.clock.now += 3600
+    billed = [
+        {"request_hash": r["request_hash"], "amount_usd": r["expected_usd"]}
+        for r in sample["economics"]["rows"]
+    ]
+    for sid in (1, 2):
+        statement = {
+            "mode": "send",
+            "target": "alpha",
+            "first_sample": sid,
+            "last_sample": sid,
+            "rows": billed,
+        }
+        result = runner("reconcile", doc=statement, code=1)[0]
+        assert result["status"] == "incomplete" and result["counts"]["duplicate_expected"] == 3
+        assert result["matched"] == 0 and result["delta_usd"] is None
+
+
+def test_reconcile_detects_excess_even_if_tariff_matches(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+
+    def inflate(turn, reply):
+        usage = reply["usage"]
+        usage["completion_tokens"] += 66
+        usage["total_tokens"] += 66
+
+    mock_chat(monkeypatch, doc, inflate)
+    sample = runner("monitor", "--send", doc=doc)[0]
+    billed = [
+        {"request_hash": r["request_hash"], "amount_usd": r["expected_usd"]}
+        for r in sample["economics"]["rows"]
+    ]
+    statement = {"mode": "send", "target": "alpha", "first_sample": 1, "last_sample": 1, "rows": billed}
+    result = runner("reconcile", doc=statement)[0]
+    assert result["status"] == "match" and result["basis"] == "reported_usage"
+    assert result["usage_signals"] == {"usage_excess": 1}
+
+
+def test_wrong_counter_cap_and_changed_digest_fail_before_send(runner):
+    doc = config(scenario="tokens.json")
+    doc["targets"][0]["max_tokens"] = 158
+    runner("monitor", "--simulate", doc=doc, code=2)
+    assert not runner.db.exists()
+    doc["targets"][0]["max_tokens"] = 256
+    runner("monitor", "--simulate", doc=doc)
+    reference = runner.db.parent / "counts.o200k.example.json"
+    reference.write_text(reference.read_text().replace("2079", "3080"))
+    runner("monitor", "--simulate", doc=doc, code=2)
+
+
+def test_disappearing_usage_resets_previous_clear(runner, monkeypatch):
+    doc = config()
+    doc["targets"][0]["gap_sec"] = 0
+    for missing in (False, True):
+        mock_chat(monkeypatch, doc, (lambda i, r: r.pop("usage")) if missing else (lambda *a: None))
+        for _ in range(2):
+            runner("monitor", "--send", doc=doc)
+            runner.clock.now += 3600
+        summary = runner("history")[0]["targets"][0]["economics"]
+        assert summary["state"] == ("unknown" if missing else "clear")
+
+
+def test_only_confirmed_side_can_recover(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+
+    def reply(turn, body):
+        u = body["usage"]
+        u["prompt_tokens"] += excess * turn
+        u["total_tokens"] += excess * turn
+        del u["completion_tokens_details"]
+
+    mock_chat(monkeypatch, doc, reply)
+    for excess in (100, 0):
+        for _ in range(2):
+            runner("monitor", "--send", doc=doc)
+            runner.clock.now += 3600
+        summary = runner("history")[0]["targets"][0]["economics"]
+        assert summary["state"] == ("excess_input" if excess else "unknown")
+
+
+def test_small_fake_counters_do_not_count_as_recovery(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+
+    def reply(turn, body):
+        body["usage"].update(prompt_tokens=42, completion_tokens=1, total_tokens=43)
+
+    mock_chat(monkeypatch, doc, reply)
+    audit = runner("monitor", "--send", doc=doc)[0]["economics"]
+    assert audit["counts"]["input_signal"] == audit["counts"]["output_signal"] == "inconsistent"
+    assert audit["signal"] == "unknown"
+
+
+def test_repricing_over_reserve_protects_next_slot(runner):
+    doc = config(api="messages")
+    doc.update(daily_budget_usd="0.01")
+    doc["targets"][0]["reserve_usd_per_call"] = "0.001"
+    sample = runner("monitor", "--simulate", doc=doc)[0]
+    assert sample["economics"]["reserve_overrun_micros"] > 0
+    runner.clock.now += 3600
+    assert runner("monitor", "--simulate", doc=doc)[0]["outcome"] == "budget"
+    assert runner("history")[0]["daily_calls_reserved"] == 4
+
+
+def test_incomplete_pricing_coverage_after_worker_crash(runner):
+    doc = config(api="messages")
+    schedule = parse(doc)
+    runner("monitor", "--simulate", doc=doc)
+    runner.clock.now += 3600
+    with closing(monitor_store.connect(runner.db)) as db:
+        storage = monitor_store.Ledger(db)
+        assert storage.claim(schedule.probes[0], schedule, runner.clock.now, configured=True)
+    for _ in range(2):
+        result = runner("history")[0]["targets"][0]["economics"]
+        assert result["unconfirmed_runs"] == 1
+        assert result["unconfirmed_calls_max"] == 4
+        assert result["unconfirmed_reserve_micros"] == 80000
+        runner.clock.now += 3600
+        runner("monitor", "--simulate", doc=doc)
+
+
+def test_header_id_preferred_stored_only_as_digest(runner, monkeypatch):
+    doc = config(scenario="tokens.json")
+    monkeypatch.setenv("KYA_MONITOR_KEY_SAMPLE", "fixture-key")
+    p = parse(doc, directory=ROOT).probes[0]
+    turn = 0
+
+    class Fake:
+        def __init__(self, *args, **kwargs):
+            self.status = 200
+
+        def request(self, method, path, body, headers):
+            nonlocal turn
+            turn += 1
+            r = economy.synthetic(p, SimpleNamespace(scenario="tokens.json", turn=turn))
+            self.data = r.body.encode()
+
+        def getresponse(self):
+            return self
+
+        def getheader(self, name):
+            return {"Content-Type": "application/json", "x-request-id": f"private-id-{turn}"}.get(name)
+
+        def read1(self, size):
+            data, self.data = self.data[:size], self.data[size:]
+            return data
+
+        def close(self):
+            pass
+
+    # Restore the real wire function but intercept its connection before any I/O.
+    monkeypatch.setattr(live, "_post", ORIGINAL_POST)
+    monkeypatch.setattr(live.http.client, "HTTPSConnection", Fake)
+    rows = runner("monitor", "--send", doc=doc)[0]["economics"]["rows"]
+    assert [r["request_hash"] for r in rows] == [economy.id_hash(f"private-id-{i}") for i in (1, 2, 3)]
+    assert {r["id_source"] for r in rows} == {"x-request-id"}
+
+
+def test_documented_example_matches_external_fixture(runner):
+    record = runner("monitor", "--simulate", doc=json.loads(EXAMPLE.read_text()))[0]
+    assert record["sample"] == 1
+    document = json.loads((ROOT / "statement.example.json").read_text())
+    output = runner("reconcile", doc=document)[0]
+    assert output["matched"] == 4 and output["billed_usd"] == "0.0225344"
+    assert output["delta_usd"] == "0" and output["status"] == "match"
+    document["rows"][1]["amount_usd"] = "0.0019232"
+    assert runner("reconcile", doc=document, code=1)[0]["delta_usd"] == "0.001"
+
+
+def test_invalid_usage_recovers_without_optional_thinking_split(runner, monkeypatch):
+    doc = config(scenario="tokens.json", api="messages")
+
+    def modify(turn, reply):
+        usage = reply["usage"]
+        del usage["output_tokens_details"]
+        if broken:
+            usage["output_tokens"] = 0
+
+    mock_chat(monkeypatch, doc, modify)
+    for broken in (True, False):
+        for _ in range(2):
+            runner("monitor", "--send", doc=doc)
+            runner.clock.now += 3600
+        summary = runner("history")[0]["targets"][0]["economics"]
+        assert summary["state"] == ("invalid_usage" if broken else "unknown")

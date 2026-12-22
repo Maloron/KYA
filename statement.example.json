@@ -1,0 +1,12 @@
+{
+  "mode": "simulate",
+  "target": "sample-cache",
+  "first_sample": 1,
+  "last_sample": 1,
+  "rows": [
+    {"request_id": "kya-sim-sample-cache-1-1", "amount_usd": "0.010344"},
+    {"request_id": "kya-sim-sample-cache-1-2", "amount_usd": "0.0009232"},
+    {"request_id": "kya-sim-sample-cache-1-3", "amount_usd": "0.0009232"},
+    {"request_id": "kya-sim-sample-cache-1-4", "amount_usd": "0.010344"}
+  ]
+}

@@ -1,6 +1,6 @@
 # Источники и границы матрицы KYA
 
-На 22 декабря 2026 года в [каталоге](kya/models.json) 22 идентификатора моделей и 31 сочетание модели и API. Поле `source` указывает на один из разделов ниже. `as_of` — дата сверки с документацией. Доступ конкретного аккаунта и поведение стороннего шлюза требуют отдельной проверки.
+На 22 декабря 2026 года в [каталоге](kya/models.json) 28 идентификаторов моделей и 43 сочетания модели и API. Поле `source` указывает на один из разделов ниже. `as_of` — дата сверки источников. Доступ конкретного аккаунта и поведение стороннего шлюза требуют отдельной проверки.
 
 В `check` перечислены проверки, которые имеет смысл запустить. Например, поддержка параллельных вызовов позволяет проверить две функции за ход, но модель может выбрать одну. В `exclude` попадают несовместимые с текущим запросом сценарии. Если отметки нет в обоих списках, вопрос остаётся открытым. Результат `SKIPPED` ничего не говорит об успехе или ошибке поставщика.
 
@@ -20,11 +20,16 @@
 | Модель | Как KYA выбирает проверки |
 |---|---|
 | [GPT-4.1](https://developers.openai.com/api/docs/models/gpt-4.1), [4.1 mini](https://developers.openai.com/api/docs/models/gpt-4.1-mini) | Пропускаем управление рассуждениями. |
+| [GPT-5.3 Codex](https://developers.openai.com/api/docs/models/gpt-5.3-codex), [5.4 Pro](https://developers.openai.com/api/docs/models/gpt-5.4-pro) | У официального API выбираем Responses. Строка Chat предназначена только для проверки шлюза. У Pro исключены `structured` и `reasoning_off`. У Codex `reasoning_off` оставлен без отметки до подтверждения. |
 | [GPT-5.4](https://developers.openai.com/api/docs/models/gpt-5.4), [5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini), [5.5](https://developers.openai.com/api/docs/models/gpt-5.5) | Проверяем `medium` и `none`. |
+| [GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol), [5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra), [6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol) | В Chat с функциями явно передаём `reasoning_effort=none`. Без параметра действует `medium`. |
+| [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra) | Режим `none` недоступен. Для функций выбираем Responses. Chat с функциями проверяем отдельно на шлюзе. |
 | [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), [6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) | Оба режима доступны. Инструменты проверяем через Responses. |
 | [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol), [6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) | Проверяем `medium`, исключаем `none`. Инструменты проверяем через Responses. |
 
-Начиная с GPT-5.4 [для инструментов в Chat](https://developers.openai.com/api/docs/guides/migrate-to-responses) нужен `reasoning_effort=none`. KYA оставляет параметр по умолчанию в заданиях с инструментами. У GPT-5.4 и 5.4 mini это `none`, у GPT-5.5 и GPT-6 Luna — `medium`. Для последних двух моделей пропуск относится именно к такому заданию. GPT-6.1 Terra требует Responses, а GPT-6.2 Sol и GPT-6.3 Astra не поддерживают `none`.
+Учитываем [ограничения OpenAI на функции в Chat](https://developers.openai.com/api/docs/guides/migrate-to-responses). Для GPT-5.4 и 5.4 mini по умолчанию действует `none`, для GPT-5.5 и GPT-6 Luna — `medium`. Для последних двух моделей матрица по-прежнему пропускает задания с функциями в режиме по умолчанию. GPT-6.1 Terra требует Responses, а GPT-6.2 Sol и GPT-6.3 Astra не поддерживают `none`.
+
+Для шести добавленных GPT перечень проб также учитывает [снимок LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) от 22 декабря, включая ограничения Pro, и отказы официального API при проверке Chat. Общая отметка поддержки функций в снимке не подтверждает совместимость каждого сочетания параметров. Успех задания с явным `none` или конвертацию на конкретном шлюзе нужно проверять отдельно. [Примеры планов](MODELS.md#chat-и-responses).
 
 Для моделей с изображениями включён [ввод PDF](https://developers.openai.com/api/docs/guides/file-inputs). Основание для тестов инструментов со ссылками — [схемы функций](https://developers.openai.com/api/docs/guides/function-calling) и [локальные определения JSON Schema](https://developers.openai.com/api/docs/guides/structured-outputs). Тест `refs` проверяет один конкретный пример с `$defs` и `$ref`.
 

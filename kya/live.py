@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from . import baseline, core, extended
 from .catalog import load_catalog
 from .common import label
+from .matrix_report import chat_note
 from .usage import LIMIT_FIELDS
 
 # Base paths include the API version. Only a separate, explicit key is used for custom hosts.
@@ -45,6 +46,11 @@ def register(sub):
     p.add_argument("--base-url", help="HTTPS-адрес шлюза вместе с версией API")
     p.add_argument("--gateway-auth", choices=("native", "bearer"), default="native")
     p.add_argument("--gateway-model", help="Имя той же модели на шлюзе")
+    p.add_argument(
+        "--gateway-chat",
+        action="store_true",
+        help="Проверить поддержку Chat сверх нативного API по матрице",
+    )
     p.add_argument("--route-tag", help="Нейтральная метка закреплённого маршрута, например control-a")
     p.add_argument("--stream-profile", choices=("strict", "litellm"), default="strict")
     p.add_argument("--compare", action="store_true", help="Сравнить официальный API и шлюз")
@@ -101,7 +107,7 @@ def _endpoint(args, gateway):
     return Endpoint(parts.hostname, parts.port, parts.path.rstrip("/") + suffix, env, model, bearer)
 
 
-def _wire(req, endpoint, cap):
+def _wire(req, endpoint, cap, *, include_usage=False):
     api = req.target.api
     body = dict(req.body)
     path = endpoint.path
@@ -112,14 +118,16 @@ def _wire(req, endpoint, cap):
     else:
         body["model"] = endpoint.model
         config = body
+    if include_usage and api == "chat" and req.stream:
+        body["stream_options"] = {**body.get("stream_options", {}), "include_usage": True}
     if req.scenario.split(".")[0] not in FIXED:
         config[LIMIT_FIELDS[api]] = cap
     payload = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     return path, payload
 
 
-def _post(req, endpoint, key, cap):
-    path, body = _wire(req, endpoint, cap)
+def _post(req, endpoint, key, cap, *, timing=None, timeout=90):
+    path, body = _wire(req, endpoint, cap, include_usage=timing is not None and timing.include_usage)
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if req.stream else "application/json",
@@ -130,15 +138,40 @@ def _post(req, endpoint, key, cap):
         headers["Authorization"] = "Bearer " + key
     else:
         headers["x-goog-api-key" if req.target.api == "gemini" else "x-api-key"] = key
-    conn = http.client.HTTPSConnection(endpoint.host, port=endpoint.port, timeout=90)
+    conn = http.client.HTTPSConnection(endpoint.host, port=endpoint.port, timeout=timeout)
+    conn.debuglevel = 0  # Never inherit process-wide HTTP dumps of request bodies or authorization.
     try:
+        if timing is not None:
+            timing.start()
         conn.request("POST", path, body=body, headers=headers)
+        sock = getattr(conn, "sock", None)
+        if timing is not None:
+            timing.arm(sock, timeout)
         response = conn.getresponse()
-        data = response.read(MAX_BYTES + 1)
+        mime = response.getheader("Content-Type") or ""
+        if timing is not None:
+            if timing.id_source and timing.id_source != "body":
+                from .economy import id_hash
+
+                fields = (
+                    ("x-request-id", "request-id", "x-goog-request-id")
+                    if timing.id_source == "auto"
+                    else (timing.id_source,)
+                )
+                for field in fields:
+                    timing.request_hash = id_hash(response.getheader(field))
+                    if timing.request_hash:
+                        timing.id_source = field
+                        break
+            data = timing.read(response, sock, timeout, MAX_BYTES, req, mime)
+        else:
+            data = response.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ValueError("response too large")
-        return core.Reply(response.status, response.getheader("Content-Type") or "", data)
+        return core.Reply(response.status, mime, data)
     finally:
+        if timing is not None:
+            timing.finish()
         conn.close()
 
 
@@ -187,11 +220,25 @@ def _prepare(args):
         endpoints["reference"] = _endpoint(args, False)
     if args.base_url:
         endpoints["candidate"] = _endpoint(args, True)
+    catalog = load_catalog(args.catalog) if args.matrix or args.catalog else None
+    gateway_chat = getattr(args, "gateway_chat", False)
+    if gateway_chat and (
+        not catalog
+        or args.api != "chat"
+        or not args.base_url
+        or endpoints["candidate"].host.rstrip(".") == urlsplit(DEFAULTS["chat"][0]).hostname
+    ):
+        raise SettingsError("Для --gateway-chat нужны --api chat, матрица и --base-url стороннего шлюза.")
     targets = [
-        core.Target(name, args.api, args.model, args.stream_profile if name == "candidate" else "strict")
+        core.Target(
+            name,
+            args.api,
+            args.model,
+            args.stream_profile if name == "candidate" else "strict",
+            gateway_chat=gateway_chat and name == "candidate",
+        )
         for name in endpoints
     ]
-    catalog = load_catalog(args.catalog) if args.matrix or args.catalog else None
     return cases, targets, endpoints, catalog
 
 
@@ -201,7 +248,10 @@ def _sessions(args, endpoints, budget):
     if budget["max_calls"] > args.max_calls:
         raise SettingsError(f"План требует до {budget['max_calls']} вызовов. Проверьте --max-calls.")
     sessions = {}
+    active = core.active_targets(budget)
     for name, ep in endpoints.items():
+        if name not in active:
+            continue
         key = _key(ep.env, ep.host)
         if name == "candidate" and "reference" in sessions and sessions["reference"].key == key:
             raise SettingsError("Используйте разные ключи для шлюза и эталона.")
@@ -240,7 +290,7 @@ def _execute(args, cases, targets, sessions, catalog):
         catalog=catalog,
     )
     for row in result["rows"]:
-        if row["scenario"] in sessions[row["target"]].skipped:
+        if row["status"] != "SKIPPED" and row["scenario"] in sessions[row["target"]].skipped:
             result["calls"] -= row["calls"]
             row.update(status="SKIPPED", reason="target_stopped", calls=0)
             if "comparison" in row:
@@ -268,6 +318,9 @@ def _markdown(data):
         from .fingerprint_flow import describe
 
         lines += describe(data) + [""]
+    for name, info in data["plan"].get("by_target", {}).items():
+        if note := chat_note(info):
+            lines += [f"**{name}** · {note}", ""]
     if not data["rows"]:
         return "\n".join(lines)
     lines += [
@@ -317,7 +370,9 @@ def main(args):
                 raise SettingsError("Нет проверок API. Для отдельной серии используйте --fingerprint-only.")
             if args.route_tag == "reference":
                 raise SettingsError("Выберите отдельную метку для шлюза.")
-            detector = fingerprint_flow.prepare(args, targets, budget)
+            active = core.active_targets(budget)
+            fingerprint_targets = [t for t in targets if t.name in active]
+            detector = fingerprint_flow.prepare(args, fingerprint_targets, budget)
             if args.fingerprint_only and args.send and not budget["fingerprint"]["available"]:
                 raise SettingsError("В банке Dubias нет эталона этой модели. Запросов не было.")
         data = {"sent": args.send, "api": args.api, "model": args.model, "plan": budget}
@@ -359,7 +414,7 @@ def main(args):
                 else:
                     data.update(calls=0, rows=[], reference=None)
                 if prompts:
-                    fingerprint_flow.run(data, detector, prompts, targets, sessions)
+                    fingerprint_flow.run(data, detector, prompts, fingerprint_targets, sessions)
             text = json.dumps(data, ensure_ascii=False, indent=2) if args.json else _markdown(data)
             try:
                 print(text, file=dest)

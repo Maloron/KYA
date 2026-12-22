@@ -61,6 +61,18 @@ def test_only_independent_official_runs_are_accepted_by_default(run):
     assert baseline.build([a, b, c])["scenarios"]["text.json"]["confirmed"]
 
 
+def test_explicit_chat_tool_effort_is_not_a_default_mode_baseline(run):
+    options = ("--profile", "basic", "--model", "gpt-5.6-sol")
+    reports = [run(*options, "--matrix") for _ in range(3)]
+    reference = baseline.build(reports)
+    with pytest.raises(ValueError):
+        baseline.build([*reports[:2], run(*options)])
+    explicit = run(*GW, *options, "--matrix")
+    assert baseline.assess(reference, explicit)["counts"] == {"MATCH": 6}
+    default = run(*GW, *options)
+    assert baseline.assess(reference, default)["counts"] == {"MATCH": 2, "NOT_COMPARABLE": 4}
+
+
 @pytest.mark.parametrize(
     "value", ["nosend", "legacy", "protocol", "calls", "code", "future", "wrong_row", "repeat"]
 )

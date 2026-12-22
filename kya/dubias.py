@@ -1,6 +1,7 @@
 """Use a preloaded Dubias detector or import existing scores."""
 
 from .common import label
+from .core import active_targets
 
 
 def analyze(detector, outputs, *, tag: str, model: str) -> dict:
@@ -81,6 +82,7 @@ def _validate_live(doc, scores, skipped):
     targets = plan.get("targets")
     if targets not in (["reference"], ["candidate"], ["reference", "candidate"]):
         raise ValueError("Invalid targets")
+    targets = active_targets(plan)
     route = doc.get("run", {}).get("route_tag", "candidate")
     expected = {label(route) if name == "candidate" else name for name in targets}
     if len(expected) != len(targets) or ("candidate" in targets and route == "reference"):

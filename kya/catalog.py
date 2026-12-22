@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from importlib.resources import files
 from pathlib import Path
@@ -51,6 +51,18 @@ _NEEDS = {
 }
 
 
+def uses_tools(name):
+    return "tools" in _NEEDS.get(name.partition(".")[0], ())
+
+
+def _without_reasoning(case):
+    # Bind the setting to the whole scenario, including the tool result turn.
+    def check(api, model, send):
+        return case.check(api, model, lambda body: send(dict(body, reasoning_effort="none")))
+
+    return replace(case, check=check)
+
+
 def _flags(items):
     if (
         not isinstance(items, list)
@@ -70,10 +82,11 @@ class Entry:
     mode: str
     check: frozenset[str]
     exclude: frozenset[str]
+    chat_policy: str | None = None
 
     @classmethod
     def read(cls, row):
-        if not isinstance(row, dict) or row.keys() != {
+        if not isinstance(row, dict) or row.keys() - {"chat_policy"} != {
             "id",
             "api",
             "source",
@@ -101,7 +114,15 @@ class Entry:
             raise ValueError("incompatible tool settings")
         if "forced" in yes and "choice" in no:
             raise ValueError("forced choice without tool choice")
-        return cls(label(row["id"]), api, label(row["source"]), stamp, mode, yes, no)
+        policy = row.get("chat_policy")
+        if "chat_policy" in row:
+            if api != "chat" or policy not in ("gateway_only", "gateway_tools", "tools_effort_none"):
+                raise ValueError("invalid Chat policy")
+            if policy != "gateway_only" and not yes.issuperset(_TOOL):
+                raise ValueError("Chat policy needs tool choice")
+            if policy == "tools_effort_none" and "reasoning_off" not in yes:
+                raise ValueError("Chat policy needs reasoning off")
+        return cls(label(row["id"]), api, label(row["source"]), stamp, mode, yes, no, policy)
 
     def document(self):
         return {
@@ -112,9 +133,10 @@ class Entry:
             "mode": self.mode,
             "check": [f for f in FEATURES if f in self.check],
             "exclude": [f for f in FEATURES if f in self.exclude],
+            **({"chat_policy": self.chat_policy} if self.chat_policy else {}),
         }
 
-    def skip_reason(self, case):
+    def skip_reason(self, case, *, gateway_chat=False):
         group, _, encoding = case.name.rpartition(".")
         if (
             not isinstance(case, Builtin)
@@ -122,6 +144,11 @@ class Entry:
             or encoding != ("sse" if case.stream else "json")
         ):
             return "unknown_scenario"
+        if not gateway_chat:
+            if self.chat_policy == "gateway_only":
+                return "excluded/native_chat"
+            if self.chat_policy == "gateway_tools" and uses_tools(case.name):
+                return "excluded/native_chat_tools"
         needs = ("text", *_NEEDS[group]) + (("stream",) if case.stream else ())
         for name in needs:
             if name in self.exclude:
@@ -168,12 +195,14 @@ class Catalog:
         missing = "unknown_api" if matches else "unknown_model"
         skip, selected = {}, {}
         for case in cases:
-            reason = rule.skip_reason(case) if rule else missing
+            reason = rule.skip_reason(case, gateway_chat=target.gateway_chat) if rule else missing
             if reason:
                 skip[case.name] = reason
             else:
                 if case.name.partition(".")[0] in ("reasoning", "reasoning_off"):
                     case = reasoning.for_mode(case, rule.mode)
+                elif rule.chat_policy == "tools_effort_none" and uses_tools(case.name):
+                    case = _without_reasoning(case)
                 selected[case.name] = case
         info = {
             "model": target.model,
@@ -185,6 +214,10 @@ class Catalog:
             "run": list(selected),
             "max_calls": sum(case.calls for case in selected.values()),
         }
+        if rule and rule.chat_policy:
+            info["chat_policy"] = rule.chat_policy
+        if target.gateway_chat:
+            info["gateway_chat"] = True
         return info, selected
 
 

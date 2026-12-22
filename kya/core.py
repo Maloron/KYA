@@ -14,12 +14,15 @@ class Target:
     api: str
     model: str
     stream_profile: str = "strict"
+    gateway_chat: bool = False
 
     def __post_init__(self):
         label(self.name)
         label(self.model)
         if self.api not in contract.APIS:
             raise ValueError("unsupported protocol")
+        if type(self.gateway_chat) is not bool or (self.gateway_chat and self.api != "chat"):
+            raise ValueError("invalid gateway Chat setting")
         if self.stream_profile != "strict" and not (
             self.stream_profile == "litellm" and self.api in ("chat", "responses")
         ):
@@ -132,6 +135,8 @@ def _schedule(targets, scenarios, catalog):
         budget["stream_profiles"] = profiles
     active = {case.name: case for case in scenarios}
     if catalog is None:
+        if any(t.gateway_chat for t in targets):
+            raise ValueError("gateway Chat requires a catalog")
         return budget, dict.fromkeys(names, active)
     selected, info = {}, {}
     for target in targets:
@@ -147,6 +152,13 @@ def _schedule(targets, scenarios, catalog):
 def plan(targets, scenarios=DEFAULTS, *, catalog=None):
     """Describe the upper bound before touching any supplied transport."""
     return _schedule(tuple(targets), tuple(scenarios), catalog)[0]
+
+
+def active_targets(plan):
+    """Only these endpoints need credentials or optional fingerprint calls."""
+    if "by_target" not in plan:
+        return plan["targets"]
+    return [name for name in plan["targets"] if plan["by_target"][name]["run"]]
 
 
 class _Unavailable(Exception):
@@ -339,7 +351,7 @@ def run_suite(
             for name, row in batch.items():
                 if name == reference:
                     continue
-                if row["status"] == "SKIPPED" or any(
+                if "SKIPPED" in (row["status"], ctrl["status"]) or any(
                     row.get(k) != ctrl.get(k) for k in ("model", "api", "stream_profile")
                 ):
                     row["comparison"] = "NOT_COMPARABLE"

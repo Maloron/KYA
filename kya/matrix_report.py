@@ -1,6 +1,6 @@
 """Markdown and semantic differences for validated kya.models/1 documents."""
 
-from .catalog import FEATURES
+from .catalog import FEATURES, uses_tools
 from .contract import APIS
 
 _API = {
@@ -27,6 +27,12 @@ _LABEL = {
     "mode": "Режим",
     "source": "Источник",
     "as_of": "Дата",
+    "chat_policy": "Ограничение Chat",
+}
+_CHAT = {
+    "gateway_only": "Chat только через шлюз",
+    "gateway_tools": "функции в Chat только через шлюз",
+    "tools_effort_none": "функции с `reasoning_effort=none` на каждом ходе",
 }
 _MARK = {"check": "+", "exclude": "−", "unknown": "?"}
 _KIND = {"added": "Добавлена", "removed": "Удалена", "changed": "Изменена"}
@@ -49,10 +55,23 @@ _GUIDE = (
 )
 
 
+def chat_note(info):
+    policy = info.get("chat_policy")
+    if not policy:
+        return ""
+    if policy != "gateway_only" and not any(uses_tools(name) for name in (*info["run"], *info["skip"])):
+        return ""
+    if policy == "tools_effort_none":
+        return _CHAT[policy]
+    return _CHAT[policy] + (" · проверяем совместимость" if info.get("gateway_chat") else " · пропуск")
+
+
 def _index(doc):
     rows = {}
     for model in doc["models"]:
         fields = {k: model[k] for k in ("source", "as_of", "mode")}
+        if "chat_policy" in model:
+            fields["chat_policy"] = model["chat_policy"]
         fields.update(dict.fromkeys(FEATURES, "unknown"))
         for state in ("check", "exclude"):
             fields.update(dict.fromkeys(model[state], state))
@@ -80,7 +99,10 @@ def markdown(doc) -> str:
             common[key] = states.pop()
     if common:
         summary = " · ".join(f"{_LABEL[k]} **{_MARK[v]}**" for k, v in common.items())
-        out += ["", f"Для всех моделей · {summary}"]
+        if any(fields.get("chat_policy") == "gateway_only" for fields in rows.values()):
+            out += ["", f"Для доступных подключений с учётом ограничений Chat · {summary}"]
+        else:
+            out += ["", f"Для всех моделей · {summary}"]
 
     columns = [k for k in FEATURES if k not in common]
     sources = {}
@@ -88,12 +110,28 @@ def markdown(doc) -> str:
         models = sorted(model for a, model in rows if a == api)
         if not models:
             continue
-        header = ["Модель", *(_LABEL[k] for k in columns), "Режим", "Источник"]
-        out += ["", f"## {_API[api]}", "", _line(header), _line(["---"] + [":---:"] * (len(header) - 1))]
+        out += ["", f"## {_API[api]}", ""]
+        policies = any("chat_policy" in rows[api, name] for name in models)
+        if policies:
+            out += [
+                "Для помеченных строк «+» действует с указанным ограничением.",
+                "Пробы совместимости шлюза включаются отдельно через `--gateway-chat`.",
+                "",
+            ]
+        header = [
+            "Модель",
+            *(["Ограничение Chat"] if policies else []),
+            *(_LABEL[k] for k in columns),
+            "Режим",
+            "Источник",
+        ]
+        out += [_line(header), _line(["---"] + [":---:"] * (len(header) - 1))]
         for model in models:
             fields = rows[api, model]
             source = sources.setdefault((fields["source"], fields["as_of"]), len(sources) + 1)
             marks = [_MARK[fields[key]] for key in columns]
+            if policies:
+                marks.insert(0, _CHAT.get(fields.get("chat_policy"), "—"))
             out.append(_line([f"`{model}`", *marks, f"`{fields['mode']}`", str(source)]))
     out += ["", "## Источники", ""]
     for (name, stamp), number in sources.items():
@@ -115,7 +153,7 @@ def diff(before, after) -> list[dict]:
     items = []
     for api, model in sorted(old.keys() | new.keys(), key=lambda k: (APIS.index(k[0]), k[1])):
         a, b = old.get((api, model), {}), new.get((api, model), {})
-        fields = {k: {"before": a.get(k), "after": b.get(k)} for k in a or b if a.get(k) != b.get(k)}
+        fields = {k: {"before": a.get(k), "after": b.get(k)} for k in a | b if a.get(k) != b.get(k)}
         if fields:
             kind = "added" if not a else "removed" if not b else "changed"
             items.append({"id": model, "api": api, "kind": kind, "fields": fields})
@@ -135,11 +173,15 @@ def changes(items) -> str:
                 a, b = pair["before"], pair["after"]
                 if key in FEATURES:
                     a, b = _MARK[a], _MARK[b]
+                if key == "chat_policy":
+                    a, b = a or "—", b or "—"
                 out.append(f"- {_LABEL[key]} · `{a}` → `{b}`")
         else:
             side = "after" if kind == "added" else "before"
             row = {key: pair[side] for key, pair in fields.items()}
             out += [f"`{row['source']}` · {row['as_of']} · режим `{row['mode']}`", ""]
+            if "chat_policy" in row:
+                out.append(f"- Ограничение Chat · {_CHAT[row['chat_policy']]}")
             for status, mark in _MARK.items():
                 names = [_LABEL[k] for k in FEATURES if row[k] == status]
                 if names:
