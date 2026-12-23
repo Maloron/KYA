@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from . import contract
 from .common import label, parse_json
-from .stream import litellm_stream
+from .stream import assemble, litellm_stream
 from .stream_errors import failure_reason, json_failure_reason
 
 
@@ -233,6 +233,14 @@ _REPORT_TYPES = {
 }
 
 
+MESSAGES_TOOL_STREAMS = ("tool.sse", "parallel.sse", "refs.sse")
+TOOL_INPUT_FORMAT = {
+    "object": "В начале блока `tool_use` поле `input` содержит объект",
+    "missing": "Предупреждение — в начале блока `tool_use` нет поля `input`",
+    "invalid": "Неверный формат поля `input` в начале блока `tool_use`",
+}
+
+
 def _check(target, case, transport, *, skip=None):
     row = {
         "target": target.name,
@@ -289,6 +297,21 @@ def _check(target, case, transport, *, skip=None):
             raise contract.Violation("wrong_content_type")
         raw = reply.body.decode("utf-8") if isinstance(reply.body, bytes) else reply.body
         if case.stream:
+            if (
+                target.api == "messages"
+                and isinstance(case, Builtin)
+                and case.name in MESSAGES_TOOL_STREAMS
+                and req.turn == 1
+            ):
+                # Decode once. The normal tool contract still checks arguments, IDs and turn two.
+                try:
+                    return assemble(
+                        "messages", mime, raw, parallel=case.name == "parallel.sse", input_report=row
+                    )
+                except (ValueError, OverflowError):
+                    raise contract.Violation(
+                        failure_reason(target.api, raw, allow_missing_input=True)
+                    ) from None
             if target.stream_profile == "litellm":
                 try:
                     raw, notes = litellm_stream(target.api, raw)

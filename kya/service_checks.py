@@ -165,8 +165,9 @@ def _api(target, plan, adapter, meter, out, cases):
             "dispatch_cancelled" if meter.cancelled else blocked or _stop_reason(row["http"], row["reason"])
         )
         item = {key: row[key] for key in ("scenario", "status", "reason", "http")}
-        if "stream_profile" in row:
-            item["stream_profile"] = row["stream_profile"]
+        for key in ("stream_profile", "tool_input_format"):
+            if key in row:
+                item[key] = row[key]
         item["calls"] = len(meter.times) - before
         if blocked:
             item.update(status="INCOMPLETE", reason=blocked)

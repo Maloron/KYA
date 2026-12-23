@@ -184,7 +184,7 @@ def _merge_message_usage(usage, update):
     usage.update({k: v for k, v in update.items() if k != key})
 
 
-def _messages(events, expected):
+def _messages(events, expected, *, input_report=None):
     stop_reason = "tool_use" if expected else "end_turn"
     state = "start"
     message, content = {}, []
@@ -217,7 +217,16 @@ def _messages(events, expected):
                     block["type"] == "tool_use" and all(content[i]["type"] == "tool_use" for i in active)
                 )
             if block["type"] == "tool_use":
-                _require(len(ids) < expected and isinstance(block["input"], dict))
+                _require(len(ids) < expected)
+                if input_report is not None:
+                    if "input" not in block:
+                        input_report["tool_input_format"] = "missing"
+                    elif isinstance(block["input"], dict):
+                        input_report.setdefault("tool_input_format", "object")
+                    else:
+                        input_report["tool_input_format"] = "invalid"
+                if input_report is None or "input" in block:
+                    _require(isinstance(block["input"], dict))
                 _require(_name(block["id"]) not in ids)
                 _name(block["name"])
                 ids.add(block["id"])
@@ -235,12 +244,15 @@ def _messages(events, expected):
                 fragments = active.pop(index)
                 if fragments:
                     block["input"] = _object("".join(fragments))
+                if block["type"] == "tool_use":
+                    # A missing initial input is recoverable only from this block's own deltas.
+                    _require("input" in block)
                 if block["type"] == "thinking":
                     _name(block["signature"])
                 continue
             delta = obj["delta"]
             if block["type"] == "tool_use":
-                _require(delta["type"] == "input_json_delta" and not block["input"])
+                _require(delta["type"] == "input_json_delta" and not block.get("input"))
                 _require(delta.get("id", block["id"]) == block["id"])
                 active[index].append(delta["partial_json"])
             else:
@@ -327,11 +339,14 @@ def _chat(events, expected):
     return {"choices": [{"message": message, "finish_reason": "tool_calls"}]}
 
 
-def assemble(api: str, content_type: str, body: str, *, parallel: bool = False) -> dict:
+def assemble(api: str, content_type: str, body: str, *, parallel: bool = False, input_report=None) -> dict:
     """Validate SSE framing, order, identifiers and JSON without echoing payloads."""
     _require(api in ("messages", "chat") and isinstance(body, str) and isinstance(content_type, str))
     _require(content_type.partition(";")[0].strip().lower() == "text/event-stream")
     try:
-        return (_messages if api == "messages" else _chat)(_events(body), 2 if parallel else 1)
+        expected = 2 if parallel else 1
+        if api == "messages":
+            return _messages(_events(body), expected, input_report=input_report)
+        return _chat(_events(body), expected)
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("Invalid or incomplete tool stream") from None

@@ -364,6 +364,8 @@ def _markdown(data):
             row.get("comparison"),
         ]
         lines.append("| " + " | ".join(x or "—" for x in cells) + " |")
+        if form := row.get("tool_input_format"):
+            lines.append(f"| | {core.TOOL_INPUT_FORMAT[form]} | | | | | |")
         for note in row.get("stream_adjustments", []):
             lines.append(f"| | Ход {note['turn']} | | | | {note['kind']} | |")
     hints = [row for row in data["rows"] if row.get("hint")]

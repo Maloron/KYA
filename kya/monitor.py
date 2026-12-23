@@ -160,6 +160,8 @@ def _measure(p, key, now, block, sample=None):
     row = core.run_suite([p.target], {p.name: send}, max_calls=case.calls, scenarios=[case])["rows"][0]
     reason = failure or row["reason"]
     values = _metrics(clocks, p.tokens)
+    if "tool_input_format" in row:
+        values["tool_input_format"] = row["tool_input_format"]
     if (
         p.audit
         and p.case.stream

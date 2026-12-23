@@ -30,7 +30,9 @@ def _observation(doc, *, side="candidate"):
     fp = plan["fingerprint"]
     tag = run.get("route_tag", "candidate")
     _require(
-        doc["sent"] is True and run["format"] == baseline.LIVE and run["contract"] == baseline.CONTRACT
+        doc["sent"] is True
+        and run["format"] == baseline.LIVE
+        and run["contract"] in baseline.READABLE_CONTRACTS
     )
     _require(re.fullmatch("[0-9a-f]{32}", run["id"]))
     if side == "candidate":

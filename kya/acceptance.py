@@ -5,6 +5,7 @@ from collections import Counter
 
 from . import baseline, catalog, contract, extended, reasoning
 from .common import label
+from .core import TOOL_INPUT_FORMAT
 from .evidence import validate_plan
 from .live import FIXED
 
@@ -33,6 +34,7 @@ _REASONS = {
     "unavailable": "Сервис недоступен или адрес не подтверждён",
     "transport": "Нет ответа от API",
     "insufficient": "Ответ не позволяет сделать вывод",
+    "legacy_stream": "Повторите старую проверку потока в новой версии KYA",
 }
 
 
@@ -83,7 +85,7 @@ def _evidence(config, report, known):
     if not report["sent"]:
         return "not_sent", {}
     run, plan = report["run"], report["plan"]
-    if run["format"] != baseline.LIVE or run["contract"] != baseline.CONTRACT:
+    if run["format"] != baseline.LIVE or run["contract"] not in baseline.READABLE_CONTRACTS:
         return "version", {}
     if not plan["scenarios"].keys() <= known:
         return "unknown_scenario", {}
@@ -126,6 +128,8 @@ def _outcome(name, row, check, settings):
         return "settings"
     if row["status"] == "PASS":
         return "passed"
+    if check.get("legacy_stream_failure"):
+        return "legacy_stream"
     if len(row["http"]) < row["calls"]:
         return "transport"
     code = row["http"][-1]
@@ -152,21 +156,25 @@ def _summary(values):
 
 
 def evaluate(config, report):
-    """Only bundled scenario names and fixed verdicts or reasons may reach the output."""
+    """Only bundled scenario names and fixed verdicts, reasons or format labels may reach the output."""
     try:
         settings = _settings(config)
         known = {case.name for case in extended.profile("extended")}
         mismatch, observed = _evidence(config, report, known)
         rows = []
         for name in dict.fromkeys(config["required"] + config["promised"]):
+            row = {"scenario": name if name in known else None}
             if name not in known:
                 reason = "unknown_scenario"
             elif mismatch or name not in observed:
                 reason = mismatch or "missing"
             else:
-                reason = _outcome(name, *observed[name], settings)
+                raw, check = observed[name]
+                reason = _outcome(name, raw, check, settings)
+                if check and "tool_input_format" in check:
+                    row["tool_input_format"] = check["tool_input_format"]
             verdict = {"passed": "PASS", "failed": "FAIL"}.get(reason, "INCONCLUSIVE")
-            row = {"scenario": name if name in known else None, "reason": reason}
+            row["reason"] = reason
             for group in _GROUPS:
                 row[group] = verdict if name in config[group] else "NOT_REQUIRED"
                 if name not in known and name in config[group]:
@@ -192,5 +200,8 @@ def describe(result):
         name = row["scenario"] or ", ".join(
             f"{g} №{row[g + '_index']}" for g in _GROUPS if g + "_index" in row
         )
-        lines.append(f"| {name} | {row['required']} | {row['promised']} | {_REASONS[row['reason']]} |")
+        detail = _REASONS[row["reason"]]
+        if "tool_input_format" in row:
+            detail += " · " + TOOL_INPUT_FORMAT[row["tool_input_format"]]
+        lines.append(f"| {name} | {row['required']} | {row['promised']} | {detail} |")
     return "\n".join(lines)

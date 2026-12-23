@@ -220,13 +220,13 @@ def _responses_prefix(events):
             _require(owners.setdefault(identity, slot) == slot)
 
 
-def failure_reason(api, body):
+def failure_reason(api, body, *, allow_missing_input=False):
     """Return a fixed diagnostic. A malformed prefix, suffix or error remains invalid."""
     try:
         events = _prefix(api, body)
         if api == "messages":
             # Permit partial text or up to two pending tool calls, but no successful end.
-            _messages(events, 2)
+            _messages(events, 2, input_report={} if allow_missing_input else None)
         elif api == "gemini":
             from .native_stream import _gemini
 

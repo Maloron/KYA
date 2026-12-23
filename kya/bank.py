@@ -77,7 +77,7 @@ def _validate_fp(fp, model, api, size, first, source):
 def _validate(entry):
     """Reject unexpected material rather than importing raw fields from a legacy file."""
     fields = {"format", "contract", "source", "model", "api", "platform", "scenarios", "runs"}
-    _check(entry["format"] == baseline.FORMAT and entry["contract"] == baseline.CONTRACT)
+    _check(entry["format"] == baseline.FORMAT and entry["contract"] in baseline.READABLE_CONTRACTS)
     model, api, platform = _key(entry)
     _check(identity._model(model) and api in contract.APIS and platform in PLATFORMS)
     _platform(entry["source"], api, platform, None)
@@ -103,16 +103,11 @@ def _validate(entry):
     _check(set(entry) == fields and (entry["scenarios"] or "fingerprint" in entry))
     limits = {entry["fingerprint"]["max_tokens"]} if "fingerprint" in entry else set()
     for name, row in entry["scenarios"].items():
-        _check(name in _CASES and set(row) == {"settings", "confirmed", "counts"})
+        _check(name in _CASES and set(row) <= {"settings", "confirmed", "counts", "tool_input_formats"})
+        baseline._validate_counts(entry, name, row, size)
         _settings(api, name, row["settings"], entry["source"])
         if name.partition(".")[0] not in FIXED:
             limits.add(row["settings"]["limit"])
-        counts = row["counts"]
-        _check(
-            counts.keys() <= set(baseline.STATES)
-            and all(type(n) is int and n >= 0 for n in counts.values())
-        )
-        _check(sum(counts.values()) == size and row["confirmed"] is (counts.get("PASS", 0) == size))
     _check(len(limits) <= 1, "Разные лимиты ответа внутри одного прогона.")
 
 
@@ -179,6 +174,7 @@ def _series(docs, side):
 
 def _build_group(docs, side, platform):
     observations = [_read(doc, side) for doc in docs]
+    _check(len({doc["run"]["contract"] for doc in docs}) == 1, "Не смешивайте версии проверок.")
     stamps, checks = zip(*observations)
     _runs(list(stamps), baseline.MIN_RUNS)
     gateway = side == "candidate"
@@ -194,7 +190,7 @@ def _build_group(docs, side, platform):
         first = docs[0]
         entry = {
             "format": baseline.FORMAT,
-            "contract": baseline.CONTRACT,
+            "contract": first["run"]["contract"],
             "model": first["model"],
             "api": first["api"],
             "source": "gateway" if gateway else "official",
@@ -380,6 +376,7 @@ def compare(data, reports, *, routes_verified=False, max_age_days=30):
     _check(len(reports) == 1 or run.get("route_tag"), "Для нескольких отчётов нужна одна метка маршрута.")
     settings = [{k: v["settings"] for k, v in checks.items()} for _, checks in observations]
     for doc, params in zip(reports, settings):
+        _check(doc["run"]["contract"] == run["contract"], "Не смешивайте версии проверок.")
         _check(
             doc["model"] == model and doc["api"] == api and params == settings[0],
             "Укажите отчёты одной модели, API и настроек.",
@@ -472,6 +469,17 @@ def describe(result):
         if row["reference_leaders"]:
             notes.append(f"- Лидеры Dubias у {row['platform']} — {_leaders(row['reference_leaders'])}.")
         for check in row["rows"]:
+            if check["run"] == 1 and (
+                missing := check.get("reference_tool_input_formats", {}).get("missing")
+            ):
+                notes.append(
+                    f"- {row['platform']} · {check['scenario']} · эталон без `input` в начале блока — {missing} из {row['runs']} прогонов."
+                )
+            if check.get("tool_input_format") in ("missing", "invalid"):
+                notes.append(
+                    f"- {row['platform']} · {check['run']} · {check['scenario']} · "
+                    + core.TOOL_INPUT_FORMAT[check["tool_input_format"]]
+                )
             if check["verdict"] != "MATCH":
                 notes.append(
                     f"- {row['platform']} · {check['run']} · {check['scenario']} · {check['verdict']}"

@@ -92,6 +92,86 @@ def test_independent_claims_one_side_only_and_fail_dominates_missing(report):
     assert acceptance.evaluate(config(required=[], promised=["tool.sse"]), doc)["verdict"] == "FAIL"
 
 
+@pytest.mark.parametrize("name", ["tool.sse", "parallel.sse", "refs.sse"])
+def test_messages_tool_format_is_separate_from_acceptance(report, name):
+    def peer(req):
+        reply = demo.transport(req)
+        if req.target.name == "candidate" and req.turn == 1:
+            return Reply(reply.status, reply.content_type, reply.body.replace(', "input": {}', ""))
+        return reply
+
+    doc = report(name, api="messages", compare=True, transport=peer)
+    for row in doc["rows"]:
+        row["hint"] = "private"
+    rules = config(api="messages", required=[name], promised=[name])
+    result = acceptance.evaluate(rules, doc)
+    (check,) = result["rows"]
+    assert check["required"] == check["promised"] == result["verdict"] == "PASS"
+    assert check["reason"] == "passed" and check["tool_input_format"] == "missing"
+    text = acceptance.describe(result)
+    assert "Предупреждение" in text and "нет поля `input`" in text
+    assert "private" not in json.dumps(result) + text
+
+    reference = acceptance.evaluate(dict(rules, target="reference"), doc)
+    assert reference["rows"][0]["tool_input_format"] == "object"
+    assert "содержит объект" in acceptance.describe(reference)
+    assert "Предупреждение" not in acceptance.describe(reference)
+    other = acceptance.evaluate(dict(rules, route_tag="other"), doc)
+    assert "tool_input_format" not in other["rows"][0]
+
+
+@pytest.mark.parametrize(
+    "value,reason,codes,verdict",
+    [
+        ("invalid", "invalid_stream", [200], "FAIL"),
+        ("missing", "wrong_receipt", [200, 200], "FAIL"),
+        ("missing", "http_unavailable", [200, 429], "INCONCLUSIVE"),
+    ],
+)
+def test_messages_tool_format_does_not_hide_failures(report, value, reason, codes, verdict):
+    doc = report("tool.sse", api="messages")
+    doc["calls"] = len(codes)
+    doc["rows"][0].update(
+        status=verdict, reason=reason, calls=len(codes), http=codes, tool_input_format=value
+    )
+    result = acceptance.evaluate(config(api="messages", required=["tool.sse"]), doc)
+    assert result["rows"][0]["tool_input_format"] == value
+    assert result["verdict"] == verdict
+    text = acceptance.describe(result)
+    assert "Проверка пройдена" not in text and "`input`" in text
+
+
+def test_legacy_messages_report_has_no_inferred_tool_format(report):
+    doc = report("tool.sse", api="messages")
+    doc["run"]["contract"] = "kya.checks/1"
+    doc["rows"][0].pop("tool_input_format", None)
+    result = acceptance.evaluate(config(api="messages", required=["tool.sse"]), doc)
+    assert result["verdict"] == "PASS"
+    assert "tool_input_format" not in result["rows"][0] and "`input`" not in acceptance.describe(result)
+    doc["rows"][0].update(status="FAIL", reason="invalid_stream", calls=1, http=[200])
+    doc["calls"] = 1
+    result = acceptance.evaluate(config(api="messages", required=["tool.sse"]), doc)
+    assert result["verdict"] == "INCONCLUSIVE" and result["rows"][0]["reason"] == "legacy_stream"
+
+
+@pytest.mark.parametrize(
+    "api,name,value",
+    [
+        ("messages", "tool.sse", "private"),
+        ("messages", "parallel.sse", {"private": True}),
+        ("messages", "tool.json", "missing"),
+        ("messages", "text.sse", "object"),
+        ("chat", "tool.sse", "missing"),
+    ],
+)
+def test_unverified_tool_format_is_rejected(report, api, name, value):
+    doc = report(name, api=api)
+    doc["rows"][0]["tool_input_format"] = value
+    with pytest.raises(ValueError) as error:
+        acceptance.evaluate(config(api=api, required=[name]), doc)
+    assert "private" not in str(error.value)
+
+
 @pytest.mark.parametrize(
     "code,reason",
     [

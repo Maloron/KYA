@@ -11,6 +11,10 @@ from types import SimpleNamespace
 from . import baseline, catalog, contract, core, economy, extended, live, quality
 from .common import label
 
+# Existing ledgers bind targets and their budgets to this exact prefix.
+# A new live evidence format alone does not change the monitor schedule.
+_SIGNATURE_VERSION = "kya.checks/1"
+
 
 def check(ok):
     if not ok:
@@ -239,7 +243,7 @@ def _probe(row, cases, matrix, directory, counters):
     if audit and audit.counter_digest:
         settings["tokenizer"] = audit.counter_digest
     signature = hashlib.sha256(
-        json.dumps([baseline.CONTRACT, settings, rule], sort_keys=True).encode()
+        json.dumps([_SIGNATURE_VERSION, settings, rule], sort_keys=True).encode()
     ).hexdigest()
     interval = integer(row["interval_sec"], 5, 604800 if case.name in quality.CASES else 86400)
     return Probe(

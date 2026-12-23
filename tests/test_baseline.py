@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from kya import Reply, baseline, demo, live
+from kya import Reply, bank, baseline, demo, live, trust
 from kya.__main__ import main
 
 GW = ("--base-url", "https://gateway.example/v1", "--gateway-model", "alternate-alias")
@@ -297,3 +297,119 @@ def test_cli_files_and_rejection_of_replayed_or_untrusted_input(run, tmp_path, c
 def test_bad_tags_fail_before_any_requests(run, args, monkeypatch):
     monkeypatch.setattr(live, "_post", lambda *_: pytest.fail("sent"))
     assert main(["live", "--api", "chat", "--model", "example", *args, "--send"]) == 2
+
+
+def _tool_report(run, *args):
+    return run(*args, "--case", "tool.sse", api="messages", model="model-a")
+
+
+def test_tool_format_is_visible_but_does_not_change_matches(run, monkeypatch):
+    transport = demo.transport
+
+    def omit_input(req):
+        reply = transport(req)
+        return Reply(reply.status, reply.content_type, reply.body.replace(', "input": {}', ""))
+
+    normal = _tool_report(run)
+    monkeypatch.setattr(demo, "transport", omit_input)
+    ref = baseline.build([normal, _tool_report(run), _tool_report(run)])
+    candidate = _tool_report(run, *CANDIDATE)
+    result = baseline.assess(ref, candidate)
+    row = result["rows"][0]
+    assert row["verdict"] == "MATCH" and row["tool_input_format"] == "missing"
+    assert row["reference_tool_input_formats"] == {"object": 1, "missing": 2}
+    assert "Предупреждение" in baseline._markdown(result)
+    data = bank.build(baselines=[ref])
+    assert "2 из 3" in bank.describe(bank.compare(data, [candidate]))
+    decision = trust.assess(data, [candidate])
+    assert decision["api_checks"]["status"] == "MATCH"
+    assert decision["api_checks"]["tool_input_formats"] == {"tool.sse": {"missing": 1}}
+    assert "Предупреждение" in trust.describe(decision)
+    candidate["rows"][0].update(status="FAIL", reason="wrong_receipt")
+    assert trust.assess(data, [candidate])["api_checks"]["identity_evidence"] == ["tool.sse"]
+    candidate["rows"][0]["reason"] = "wrong_image_answer"
+    assert not trust.assess(data, [candidate])["api_checks"]["identity_evidence"]
+
+
+@pytest.mark.parametrize(
+    "form,reason,calls",
+    [
+        ("invalid", "invalid_arguments", 1),
+        ("invalid", "invalid_stream", 2),
+        ("missing", "wrong_receipt", 1),
+        (None, "invalid_arguments", 1),
+        ("missing", "invalid_arguments", 2),
+        (None, "wrong_receipt", 2),
+    ],
+)
+def test_impossible_tool_evidence_is_rejected(run, form, reason, calls):
+    doc = _tool_report(run, *CANDIDATE)
+    doc["calls"] = calls
+    row = doc["rows"][0]
+    row.update(status="FAIL", reason=reason, calls=calls, http=[200] * calls)
+    if form:
+        row["tool_input_format"] = form
+    else:
+        del row["tool_input_format"]
+    with pytest.raises(baseline.EvidenceError):
+        baseline._observation(doc, "candidate")
+
+
+@pytest.mark.parametrize(
+    "counts,formats",
+    [
+        ({"PASS": 3}, {"invalid": 3}),
+        ({"PASS": 3}, {"missing": 2}),
+        ({"SKIPPED": 3}, {"missing": 1}),
+        ({"FAIL": 3}, {"unverified": 1}),
+        ({"FAIL": 3}, {"invalid": True}),
+    ],
+)
+def test_tool_counts_must_be_consistent_in_both_formats(run, counts, formats):
+    ref = baseline.build([_tool_report(run) for _ in range(3)])
+    ref["scenarios"]["tool.sse"].update(
+        counts=counts, confirmed=counts.get("PASS") == 3, tool_input_formats=formats
+    )
+    candidate = _tool_report(run, *CANDIDATE)
+    with pytest.raises(baseline.EvidenceError):
+        baseline.assess(ref, candidate)
+    with pytest.raises(baseline.EvidenceError):
+        bank.build(baselines=[ref])
+
+
+@pytest.mark.parametrize(
+    "reason,calls", [("wrong_receipt", 1), ("wrong_tool", 2), ("invalid_arguments", 2)]
+)
+def test_legacy_rejects_impossible_failure_turns(run, reason, calls):
+    doc = _tool_report(run, *CANDIDATE)
+    doc["run"]["contract"] = "kya.checks/1"
+    doc["calls"] = calls
+    row = doc["rows"][0]
+    del row["tool_input_format"]
+    row.update(status="FAIL", reason=reason, calls=calls, http=[200] * calls)
+    with pytest.raises(baseline.EvidenceError):
+        baseline._observation(doc, "candidate")
+
+
+def test_old_tool_controls_are_readable_but_ambiguous_failures_require_retest(run):
+    docs = [_tool_report(run) for _ in range(3)]
+    ref = baseline.build(docs)
+    data = bank.build(baselines=[ref])
+    candidate = _tool_report(run, *CANDIDATE)
+    old = _tool_report(run, *CANDIDATE)
+    for doc in [*docs, old]:
+        doc["run"]["contract"] = "kya.checks/1"
+        del doc["rows"][0]["tool_input_format"]
+    old_ref = baseline.build(docs)
+    assert baseline.assess(old_ref, candidate)["counts"] == {"MATCH": 1}
+    assert baseline.assess(ref, old)["counts"] == {"MATCH": 1}
+    with pytest.raises(baseline.EvidenceError):
+        baseline.build([*docs, _tool_report(run)])
+    with pytest.raises(baseline.EvidenceError):
+        bank.compare(data, [candidate, old])
+    old["calls"] = 1
+    old.pop("hosting")  # Older reports may lack per-response hosting signals.
+    old["rows"][0].update(status="FAIL", reason="invalid_stream", calls=1, http=[200])
+    assert baseline.assess(ref, old)["counts"] == {"NOT_COMPARABLE": 1}
+    assert not trust.assess(data, [old])["api_checks"]["common_failures"]
+    assert old["rows"][0]["status"] == "FAIL"

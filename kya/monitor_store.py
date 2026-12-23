@@ -4,7 +4,7 @@ import hashlib
 import sqlite3
 import time
 
-from . import economy_report, monitor_stats, quality, window
+from . import core, economy_report, monitor_stats, quality, window
 from .monitor_config import check, usd
 
 _SCHEMA = (
@@ -34,6 +34,15 @@ _SCHEMA = (
 _NORMAL = {"healthy", "unknown"}
 
 
+def _check_tool_input_format(target, value):
+    check(
+        target["api"] == "messages"
+        and target["scenario"] in core.MESSAGES_TOOL_STREAMS
+        and isinstance(value, str)
+        and value in core.TOOL_INPUT_FORMAT
+    )
+
+
 def connect(path, *, read_only=False):
     uri = path.resolve().as_uri() + ("?mode=ro" if read_only else "?mode=rwc")
     db = sqlite3.connect(uri, uri=True, timeout=10)
@@ -55,6 +64,8 @@ class Ledger:
                     db.execute(sql)
                 db.execute("INSERT INTO kya_monitor VALUES (?, 1)", (mode,))
             economy_report.install(db, mode)
+            if not any(r["name"] == "tool_input_format" for r in db.execute("PRAGMA table_info(samples)")):
+                db.execute("ALTER TABLE samples ADD COLUMN tool_input_format TEXT")
             if any(p.case.name in quality.CASES for p in schedule.probes):
                 quality.install(db)
             for p in schedule.probes:
@@ -160,13 +171,21 @@ class Ledger:
             db.execute("BEGIN IMMEDIATE")
             target = self._target(p.name)
             check(target["pending"] == sid)
+            if "tool_input_format" in result:
+                _check_tool_input_format(target, result["tool_input_format"])
             slot = db.execute("SELECT at,calls FROM samples WHERE id=?", (sid,)).fetchone()
             unused = slot["calls"] - result["calls"]
             updated = db.execute(
                 """UPDATE samples SET outcome=:outcome,http=:http,reason=:reason,calls=:calls,
                 reserve=:reserve,headers_ms=:headers_ms,ttft_ms=:ttft_ms,total_ms=:total_ms,
-                output_tokens=:output_tokens,tps=:tps,stream_tps=:stream_tps WHERE id=:id AND :calls BETWEEN 0 AND calls""",
-                dict(result, id=sid, reserve=result["calls"] * p.reserve),
+                output_tokens=:output_tokens,tps=:tps,stream_tps=:stream_tps,tool_input_format=:tool_input_format
+                WHERE id=:id AND :calls BETWEEN 0 AND calls""",
+                dict(
+                    result,
+                    id=sid,
+                    reserve=result["calls"] * p.reserve,
+                    tool_input_format=result.get("tool_input_format"),
+                ),
             )
             check(updated.rowcount == 1)
             extra = result.get("economics", {}).get("reserve_overrun_micros", 0)
@@ -327,7 +346,15 @@ class Ledger:
             "stream_tps",
             "skipped",
         )
-        points = [{k: row[k] for k in fields} for row in rows[-max(tail, 1) :]]
+        points = []
+        for sample in rows[-max(tail, 1) :]:
+            row = dict(sample)
+            point = {k: row[k] for k in fields}
+            # Read-only history can open ledgers from before this optional column.
+            if (form := row.get("tool_input_format")) is not None:
+                _check_tool_input_format(t, form)
+                point["tool_input_format"] = form
+            points.append(point)
         if tail:
             info["recent"] = points
         return dict(

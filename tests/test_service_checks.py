@@ -20,6 +20,7 @@ from kya import (
 )
 from kya.fingerprint import DetectorError
 from kya.service_checks import execute
+from kya.stream import _events
 
 PRIVATE = "private data https://private.invalid"
 
@@ -177,6 +178,50 @@ def test_offline_full_suite_and_three_synthetic_series_without_identity(monkeypa
     assert fp["scored"] == len(fp["series"]) == 3 and fp["calls"] == 9
     assert {s["decision"] for s in fp["series"]} == {"simulated"}
     assert fp["leader"] is None and fp["identity"] == "NOT_EVALUATED"
+    sanitized(result)
+
+
+@pytest.mark.parametrize("scenario", ["tool.sse", "parallel.sse"])
+@pytest.mark.parametrize(
+    "opening,format_seen,status",
+    [(', "input": {}', "object", "PASS"), ("", "missing", "PASS"), (', "input": null', "invalid", "FAIL")],
+)
+def test_messages_tool_input_format_preserves_outcome(scenario, opening, format_seen, status):
+    class Peer(Host):
+        def send(self, request, *, max_tokens):
+            reply = super().send(request, max_tokens=max_tokens)
+            if request.scenario == scenario and request.turn == 1:
+                body = reply.body.replace(', "input": {}', opening)
+                return core.Reply(reply.status, reply.content_type, body)
+            return reply
+
+    result = execute(event(api="messages", cases=[scenario, "text.json"]), Peer())
+    tool, text = result["steps"][0]["rows"]
+    assert tool["tool_input_format"] == format_seen
+    assert tool["status"] == result["status"] == status
+    if status == "PASS":
+        assert tool["calls"] == 2
+    assert text["status"] == "PASS" and "tool_input_format" not in text
+    sanitized(result)
+
+
+@pytest.mark.parametrize("scenario", ["tool.sse", "parallel.sse", "refs.sse"])
+def test_missing_tool_input_does_not_mask_terminal_quota(scenario):
+    class Peer(Host):
+        def send(self, request, *, max_tokens):
+            reply = super().send(request, max_tokens=max_tokens)
+            if request.scenario != scenario or request.turn != 1:
+                return reply
+            frames = list(_events(reply.body))[:-2]
+            for frame in frames:
+                frame.get("content_block", {}).pop("input", None)
+            frames.append({"type": "error", "error": {"type": "rate_limit_error", "message": PRIVATE}})
+            return core.Reply(200, reply.content_type, demo._sse("messages", frames)["sse"])
+
+    result = execute(event(api="messages", cases=[scenario, "text.json"]), Peer())
+    assert result["calls"] == 1 and result["reason"] == "quota"
+    tool, text = result["steps"][0]["rows"]
+    assert tool["tool_input_format"] == "missing" and text["status"] == "SKIPPED"
     sanitized(result)
 
 

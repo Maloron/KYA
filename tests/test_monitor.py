@@ -1,5 +1,6 @@
 """Exercise the CLI, scheduler and SQLite ledger. No real sockets, keys or sleeping."""
 
+import hashlib
 import json
 import os
 import socket
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kya import core, demo, live, monitor, notify
+from kya import core, demo, economy_report, live, monitor, monitor_store, notify
 from kya.__main__ import main
 from kya.monitor_config import parse
 from kya.monitor_store import Ledger, connect
@@ -161,6 +162,94 @@ def test_all_apis_simulation_no_keys_modes_and_restart(run, clock):
     chat = history["targets"][0]
     assert chat["samples"] == 4 and chat["outcomes"] == {"ok": 2, "missed": 2}
     assert chat["success_pct"] == 100 and chat["ttft_ms"]["n"] == 0
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("api,name", [("chat", "text.sse"), ("messages", "tool.sse")])
+def test_before_tool_format_history_and_restart(run, clock, version, api, name):
+    row = BASE | {"api": api, "case": name}
+    settings = dict(row, reserve_usd_per_call=1000)
+    signature = hashlib.sha256(
+        json.dumps(["kya.checks/1", settings, None], sort_keys=True).encode()
+    ).hexdigest()
+    with closing(connect(run.db)) as db, db:
+        for sql in monitor_store._SCHEMA:
+            db.execute(sql)
+        db.execute("INSERT INTO kya_monitor VALUES ('simulate',1)")
+        db.execute(
+            "INSERT INTO targets(target,signature,model,api,scenario,interval,due) VALUES (?,?,?,?,?,60,?)",
+            (row["id"], signature, row["model"], api, name, START + 60),
+        )
+        db.execute("INSERT INTO daily VALUES (?,1000,1000000,2,2000)", (START // 86400,))
+        db.execute(
+            "INSERT INTO samples(target,at,outcome,calls,reserve) VALUES (?,?,'ok',2,2000)",
+            (row["id"], START),
+        )
+        if version == 2:
+            economy_report.install(db, "simulate")
+
+    before = run(None, "--tail", "2")[0]
+    original = before["targets"][0]["latest"]
+    assert "tool_input_format" not in original
+    with closing(connect(run.db, read_only=True)) as db:
+        assert "tool_input_format" not in {r["name"] for r in db.execute("PRAGMA table_info(samples)")}
+    assert run(config(row), "--simulate")[0]["next_at"] == START + 60
+    assert run(None, "--tail", "2")[0] == before
+    clock.now += 60
+    result = run(config(row), "--simulate")[0]
+    after = run(None, "--tail", "2")[0]
+    assert after["daily_calls_reserved"] == 2 + result["calls"]
+    old, new = after["targets"][0]["recent"]
+    assert old == original
+    if api == "messages":
+        assert new["tool_input_format"] == result["tool_input_format"] == "object"
+    else:
+        assert "tool_input_format" not in new and "tool_input_format" not in result
+
+
+@pytest.mark.parametrize("name", ["tool.sse", "parallel.sse", "refs.sse"])
+@pytest.mark.parametrize(
+    "opening,form,outcome,calls",
+    [("", "missing", "ok", 2), (', "input": null', "invalid", "contract", 1)],
+)
+def test_monitor_messages_tool_input_format(run, monkeypatch, name, opening, form, outcome, calls):
+    original = demo.transport
+
+    def peer(req):
+        reply = original(req)
+        if req.turn == 1:
+            return core.Reply(
+                reply.status, reply.content_type, reply.body.replace(', "input": {}', opening)
+            )
+        return reply
+
+    monkeypatch.setattr(demo, "transport", peer)
+    result = run(config(BASE | {"api": "messages", "case": name}), "--simulate")[0]
+    target = run(None, "--tail", "1")[0]["targets"][0]
+    for row in (result, target["latest"], target["recent"][0]):
+        assert row["tool_input_format"] == form
+        assert (row["outcome"], row["calls"]) == (outcome, calls)
+
+
+@pytest.mark.parametrize("api,form", [("messages", "private"), ("chat", "missing")])
+def test_untrusted_tool_format_is_never_saved_or_reported(tmp_path, api, form):
+    path = tmp_path / "ledger.sqlite"
+    schedule = parse(config(BASE | {"api": api, "case": "tool.sse"}))
+    (p,) = schedule.probes
+    with closing(connect(path)) as db:
+        ledger = Ledger(db)
+        ledger.initialize(schedule, "simulate", now=START)
+        sid, block, _ = ledger.claim(p, schedule, START, configured=True)
+        good = monitor._measure(p, None, START, block)
+        with pytest.raises(ValueError):
+            ledger.finish(p, sid, dict(good, tool_input_format=form), ended=START)
+        assert db.execute("SELECT tool_input_format FROM samples").fetchone()[0] is None
+        ledger.finish(p, sid, good, ended=START)
+        with db:
+            db.execute("UPDATE samples SET tool_input_format=?", (form,))
+    with closing(connect(path, read_only=True)) as db, pytest.raises(ValueError) as error:
+        Ledger(db).report(START, START, tail=1)
+    assert "private" not in str(error.value)
 
 
 def test_watch_waits_for_due_without_catchup(run, clock):

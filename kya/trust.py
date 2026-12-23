@@ -102,14 +102,20 @@ def _api_signal(rows, reports):
         "schema_mismatch",
     }
     nonsemantic = set()
+    formats = {}
     for doc in reports:
         for item in doc["rows"]:
-            if (
-                item["target"] == "candidate"
-                and item["status"] != "PASS"
-                and (item["reason"] not in semantic or set(item["http"]) != {200})
-            ):
-                nonsemantic.add(item["scenario"])
+            if item["target"] != "candidate":
+                continue
+            name = item["scenario"]
+            relevant = semantic
+            if doc["api"] == "messages" and name in core.MESSAGES_TOOL_STREAMS:
+                relevant = {"wrong_tool", "invalid_arguments", "wrong_receipt"}
+                if form := item.get("tool_input_format"):
+                    counts = formats.setdefault(name, {})
+                    counts[form] = counts.get(form, 0) + 1
+            if item["status"] != "PASS" and (item["reason"] not in relevant or set(item["http"]) != {200}):
+                nonsemantic.add(name)
         if "reference" in doc["plan"]["targets"]:
             if "reference" not in core.active_targets(doc["plan"]):
                 blocked.update(doc["plan"]["scenarios"])
@@ -129,6 +135,7 @@ def _api_signal(rows, reports):
         "paired_unconfirmed": sorted(blocked),
         "common_failures": sorted(common or ()),
         "identity_evidence": sorted((common or set()) - nonsemantic),
+        **({"tool_input_formats": formats} if formats else {}),
         "counts": {p: r["counts"] for p, r in rows.items()},
     }
 
@@ -327,6 +334,12 @@ def describe(result):
             f"## {result['target']} · {result['model']} · {result['api']}",
             f"**{result['status']}** · {result['action']}",
             f"- API · {api['status']} · общие ошибки — {', '.join(api['common_failures']) or 'нет'}",
+            *(
+                f"- {name} · {core.TOOL_INPUT_FORMAT[form]} · прогонов — {n}"
+                for name, counts in api.get("tool_input_formats", {}).items()
+                for form, n in counts.items()
+                if form != "object"
+            ),
             f"- Dubias · {fp['verdict']} · оценено {fp['scored']}/{fp['runs']} · контроль — {fp['controls'] or 'нет'}",
             f"- Качество · {q['status']} · верно {q.get('correct', 0)}/{q.get('graded', 0)}",
             f"- Совпадения API и отпечатка на одной площадке · {', '.join(result['aligned']) or 'нет'}",

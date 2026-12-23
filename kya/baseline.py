@@ -12,12 +12,13 @@ from pathlib import Path
 from . import contract, extended, hosting, reasoning
 from .catalog import uses_tools
 from .common import label
-from .core import active_targets
+from .core import MESSAGES_TOOL_STREAMS, TOOL_INPUT_FORMAT, active_targets
 
 LIVE = "kya.live/1"
 FORMAT = "kya.baseline/1"
 # Bump when scenarios, protocol validation or request parameter semantics change.
-CONTRACT = "kya.checks/1"
+CONTRACT = "kya.checks/2"
+READABLE_CONTRACTS = ("kya.checks/1", CONTRACT)
 STATES = ("PASS", "FAIL", "INCONCLUSIVE", "SKIPPED")
 MIN_RUNS = 3
 
@@ -80,10 +81,38 @@ def _hosting(reports, side):
     return hosting.summarize(signals)
 
 
+def _tool_format(row, version, check):
+    """Only a decoded first tool turn can supply evidence about tool behaviour."""
+    is_tool = row["api"] == "messages" and row["scenario"] in MESSAGES_TOOL_STREAMS
+    if not is_tool:
+        _check("tool_input_format" not in row)
+        return
+    calls, codes, reason = row["calls"], row["http"], row["reason"]
+    argument_error = reason in ("invalid_arguments", "wrong_tool", "wrong_order")
+    if argument_error:
+        _check(codes == [200] and row["status"] == "FAIL")
+    if reason == "wrong_receipt":
+        _check(codes == [200, 200] and row["status"] == "FAIL")
+    if version != CONTRACT:
+        _check("tool_input_format" not in row)
+        if calls == 1 and reason == "invalid_stream" and row["status"] == "FAIL":
+            # A strict v1 decoder could stop before it had enough evidence to test the tool.
+            check["legacy_stream_failure"] = True
+        return
+    form = row.get("tool_input_format")
+    if "tool_input_format" in row:
+        _check(isinstance(form, str) and form in TOOL_INPUT_FORMAT and codes and codes[0] == 200)
+        if form == "invalid":
+            _check(row["status"] == "FAIL" and calls == 1 and reason == "invalid_stream")
+        check["tool_input_format"] = form
+    if calls == 2 or argument_error:
+        _check(form in ("object", "missing"))
+
+
 def _observation(report, target):
     _check(report.get("sent") is True and "run" in report, "Нужен JSON от live --send новой версии.")
     run = report["run"]
-    _check(run["format"] == LIVE and run["contract"] == CONTRACT)
+    _check(run["format"] == LIVE and run["contract"] in READABLE_CONTRACTS)
     _check(re.fullmatch(r"[a-f0-9]{32}", run["id"]))
     api, model = report["api"], label(report["model"])
     _check(api in contract.APIS)
@@ -178,6 +207,7 @@ def _observation(report, target):
             _check(api == "chat")
             settings["reasoning_effort"] = "none"
         checks[name] = {"settings": settings, "status": status}
+        _tool_format(row, run["contract"], checks[name])
     _check(checks and checks.keys() == plan["scenarios"].keys() == report["limits"].keys())
     return meta, {"id": run["id"], "at": _date(run["at"]).isoformat()}, checks
 
@@ -188,8 +218,11 @@ def build(reports, *, gateway_control=False, control_platform=None):
     _check(control_platform is None or (gateway_control and control_platform in hosting.PLATFORMS))
     runs, scenarios = [], {}
     source = None
+    version = None
     for report in reports:
         meta, run, checks = _observation(report, "candidate" if gateway_control else "reference")
+        version = version or report["run"]["contract"]
+        _check(report["run"]["contract"] == version, "Не смешивайте версии проверок в одном эталоне.")
         if gateway_control:
             _check("route_tag" in meta, "Для контроля через шлюз нужна метка --route-tag при запуске live.")
             _check("same_endpoint" not in report["run"], "Адрес шлюза совпадает с прямым API.")
@@ -213,6 +246,9 @@ def build(reports, *, gateway_control=False, control_platform=None):
             )
             counts = entry["counts"]
             counts[row["status"]] = counts.get(row["status"], 0) + 1
+            if form := row.get("tool_input_format"):
+                formats = entry.setdefault("tool_input_formats", {})
+                formats[form] = formats.get(form, 0) + 1
     hint = _hosting(reports, "candidate" if gateway_control else "reference")
     _check(
         hint == "unknown" or (gateway_control and hint == f"{source.get('platform')}_possible"),
@@ -220,12 +256,12 @@ def build(reports, *, gateway_control=False, control_platform=None):
     )
     for entry in scenarios.values():
         entry["confirmed"] = entry["counts"].get("PASS", 0) == len(runs)
-    return {"format": FORMAT, "contract": CONTRACT, **source, "runs": runs, "scenarios": scenarios}
+    return {"format": FORMAT, "contract": version, **source, "runs": runs, "scenarios": scenarios}
 
 
 def assess(baseline, report, *, max_age_days=30, routes_verified=False):
     """Compare only matched checks. Do not copy arbitrary report or baseline fields."""
-    _check(baseline["format"] == FORMAT and baseline["contract"] == CONTRACT)
+    _check(baseline["format"] == FORMAT and baseline["contract"] in READABLE_CONTRACTS)
     _check(type(max_age_days) is int and 1 <= max_age_days <= 3650)
     meta, run, checks = _observation(report, "candidate")
     _check(all(meta[k] == baseline[k] for k in ("model", "api")), "Не совпадают модель или API.")
@@ -252,6 +288,28 @@ def assess(baseline, report, *, max_age_days=30, routes_verified=False):
     return _compare(baseline, checks, stale)
 
 
+def _validate_counts(reference, name, row, size):
+    counts = row["counts"]
+    _check(isinstance(counts, dict) and counts.keys() <= set(STATES))
+    _check(all(type(n) is int and n >= 0 for n in counts.values()) and sum(counts.values()) == size)
+    passed = counts.get("PASS", 0)
+    _check(row["confirmed"] is (passed == size))
+    if (
+        reference["contract"] != CONTRACT
+        or reference["api"] != "messages"
+        or name not in MESSAGES_TOOL_STREAMS
+    ):
+        _check("tool_input_formats" not in row)
+        return
+    formats = row.get("tool_input_formats", {})
+    if "tool_input_formats" in row:
+        _check(isinstance(formats, dict) and formats and formats.keys() <= TOOL_INPUT_FORMAT.keys())
+        _check(all(type(n) is int and n > 0 for n in formats.values()))
+    _check(sum(formats.values()) <= size - counts.get("SKIPPED", 0))
+    _check(formats.get("invalid", 0) <= counts.get("FAIL", 0))
+    _check(formats.get("object", 0) + formats.get("missing", 0) >= passed)
+
+
 def _compare(reference_data, checks, stale):
     """Match one checked observation against one reference using identical settings."""
     rows = []
@@ -262,10 +320,7 @@ def _compare(reference_data, checks, stale):
     for name in sorted(reference.keys() | checks.keys()):
         entry, observed = reference.get(name), checks.get(name)
         if name in reference:
-            counts = entry["counts"]
-            _check(counts.keys() <= set(STATES) and all(type(n) is int and n >= 0 for n in counts.values()))
-            _check(sum(counts.values()) == len(runs))
-            _check(entry["confirmed"] is (counts.get("PASS", 0) == len(runs)))
+            _validate_counts(reference_data, name, entry, len(runs))
         status = observed["status"] if observed else None
         if stale:
             verdict = "STALE"
@@ -273,13 +328,20 @@ def _compare(reference_data, checks, stale):
             verdict = "NO_EVIDENCE"
         elif not observed or status == "SKIPPED":
             verdict = "NOT_TESTED"
-        elif entry["settings"] != observed["settings"]:
+        elif entry["settings"] != observed["settings"] or (
+            observed.get("legacy_stream_failure") and reference_data["contract"] == CONTRACT
+        ):
             verdict = "NOT_COMPARABLE"
         elif status == "INCONCLUSIVE":
             verdict = "INCONCLUSIVE"
         else:
             verdict = "MATCH" if status == "PASS" else "DIFF"
-        rows.append({"scenario": name, "status": status, "verdict": verdict})
+        row = {"scenario": name, "status": status, "verdict": verdict}
+        if observed and "tool_input_format" in observed:
+            row["tool_input_format"] = observed["tool_input_format"]
+        if entry and "tool_input_formats" in entry:
+            row["reference_tool_input_formats"] = dict(entry["tool_input_formats"])
+        rows.append(row)
     return {
         "source": reference_data["source"],
         "model": reference_data["model"],
@@ -319,6 +381,10 @@ def _markdown(result):
     ]
     for row in result["rows"]:
         lines.append(f"| {row['scenario']} | {row['status'] or '—'} | {row['verdict']} |")
+        if form := row.get("tool_input_format"):
+            lines.append(f"| | {TOOL_INPUT_FORMAT[form]} | |")
+        if missing := row.get("reference_tool_input_formats", {}).get("missing"):
+            lines.append(f"| | | В эталоне отсутствует `input` в {missing} прогонах |")
     return "\n".join(lines)
 
 
