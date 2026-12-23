@@ -108,6 +108,14 @@ def _signals(row, limits, previous):
     return issues or {"unknown" if missing else "healthy"}
 
 
+def thresholds(history, max_total_ms=None, max_ttft_ms=None, min_stream_tps=None):
+    return {
+        "total_ms": _threshold(history, "total_ms", max_total_ms),
+        "ttft_ms": _threshold(history, "ttft_ms", max_ttft_ms),
+        "stream_tps": _threshold(history, "stream_tps", min_stream_tps),
+    }
+
+
 def detect(rows, *, previous, max_total_ms=None, max_ttft_ms=None, min_stream_tps=None):
     """Confirm and clear incidents on consecutive slots, even across process restarts.
 
@@ -118,12 +126,7 @@ def detect(rows, *, previous, max_total_ms=None, max_ttft_ms=None, min_stream_tp
     if previous not in _INCIDENTS and previous != "healthy":
         previous = "unknown"
     rows = list(deque(rows, maxlen=HISTORY))
-    history = rows[:-2]
-    limits = {
-        "total_ms": _threshold(history, "total_ms", max_total_ms),
-        "ttft_ms": _threshold(history, "ttft_ms", max_ttft_ms),
-        "stream_tps": _threshold(history, "stream_tps", min_stream_tps),
-    }
+    limits = thresholds(rows[:-2], max_total_ms, max_ttft_ms, min_stream_tps)
     recent = [_signals(row, limits, previous) for row in rows[-2:]]
     if len(recent) == 2:
         common = recent[0] & recent[1]

@@ -245,6 +245,10 @@ def main(argv=None):
         "plan": "Рассчитать план по списку подключений",
         "demo": "Показать пример двухходового диалога",
         "report": "Прочитать результаты Dubias",
+        "identity": "Сопоставить повторные проверки Dubias по локальным отчётам",
+        "recheck": "Рассчитать повторы Dubias с парным контролем без отправки",
+        "acceptance": "Сверить требования приложения и обещания поставщика с отчётом live",
+        "judge": "Проверить оценки судьи по слепым парным сравнениям",
         "verify": "Проверить сохранённую цепочку",
         "matrix": "Показать или сравнить каталоги моделей",
         "draft": "Подготовить изменения каталога",
@@ -252,6 +256,33 @@ def main(argv=None):
     }
     for cmd, title in commands.items():
         p = sub.add_parser(cmd, allow_abbrev=False, help=title)
+        if cmd == "recheck":
+            p.add_argument("--max-calls", type=int, required=True)
+            p.add_argument("--budget-usd", required=True, help="Остаток бюджета для всех новых вызовов")
+            p.add_argument("--candidate-usd", required=True, help="Резерв на вызов проверяемой модели")
+            p.add_argument("--reference-usd", required=True, help="Резерв на один вызов контроля")
+        if cmd == "identity":
+            p.add_argument(
+                "--before", action="extend", nargs="+", type=Path, help="Более ранние серии для сравнения"
+            )
+        if cmd in ("identity", "recheck"):
+            p.add_argument(
+                "--report",
+                action="extend",
+                nargs="+",
+                type=Path,
+                required=True,
+                help="Сохранённые JSON-отчёты live",
+            )
+        if cmd == "acceptance":
+            p.add_argument(
+                "--config", type=Path, required=True, help="Требования к конкретной модели и API"
+            )
+            p.add_argument("--report", type=Path, required=True, help="Сохранённый JSON-отчёт live")
+        if cmd == "judge":
+            p.add_argument(
+                "--ratings", type=Path, required=True, help="Локальные оценки без текстов ответов"
+            )
         if cmd in ("plan", "suite", "matrix", "draft", "discover"):
             p.add_argument("--catalog", type=Path, help="Свой файл каталога моделей")
         if cmd in ("plan", "suite"):
@@ -276,19 +307,28 @@ def main(argv=None):
                     "--refresh", action="store_true", help="Обновить существующие строки в копии"
                 )
             p.add_argument("--as-of")
-        elif cmd != "suite":
+        elif cmd not in ("suite", "identity", "acceptance", "judge", "recheck"):
             p.add_argument("--dubias", type=Path, metavar="RESULTS_JSON")
             p.add_argument("--control", action="append", default=[], metavar="TAG")
         p.add_argument("--json", action="store_true", help="Результат в JSON")
         p.add_argument("--out", type=Path, help="Создать новый файл результата")
-    from . import baseline, live, monitor, sync
+    from . import bank_cli, baseline, live, monitor, observe, sync, workflow_cli
 
+    bank_cli.register(sub)
+    workflow_cli.register(sub)
     baseline.register(sub)
     live.register(sub)
     monitor.register(sub)
+    observe.register(sub)
     sync.register(sub)
     args = cli.parse_args(argv)
-    if args.command in ("monitor", "history", "reconcile"):
+    if args.command in ("trust", "cadence"):
+        return workflow_cli.main(args, load)
+    if args.command == "bank":
+        return bank_cli.main(args, load)
+    if args.command == "observe":
+        return observe.main(args, load)
+    if args.command in ("monitor", "history", "reconcile", "reserve", "triage"):
         return monitor.main(args, load)
     if args.command == "live":
         return live.main(args)
@@ -300,6 +340,41 @@ def main(argv=None):
         data = {}
         if args.command in ("matrix", "draft", "discover"):
             result = _matrix_command(args)
+        elif args.command == "judge":
+            from . import judge
+
+            summary = judge.summarize(load(args.ratings))
+            result = (
+                json.dumps(summary, ensure_ascii=False, indent=2) if args.json else judge.describe(summary)
+            )
+        elif args.command == "acceptance":
+            from . import acceptance
+
+            data = acceptance.evaluate(load(args.config), load(args.report))
+            result = (
+                json.dumps(data, ensure_ascii=False, indent=2) if args.json else acceptance.describe(data)
+            )
+        elif args.command in ("identity", "recheck"):
+            from . import identity, recheck
+
+            paths = args.report + (getattr(args, "before", None) or [])
+            if len(paths) > 100 or sum(p.stat().st_size for p in paths) > 64 * 1024 * 1024:
+                raise ValueError
+            reports = [load(p) for p in args.report]
+            if args.command == "identity":
+                before = [load(p) for p in args.before] if args.before else None
+                summary = identity.summarize(reports, before=before)
+                describe = identity.describe
+            else:
+                summary = recheck.plan(
+                    reports,
+                    max_calls=args.max_calls,
+                    budget_usd=args.budget_usd,
+                    candidate_usd=args.candidate_usd,
+                    reference_usd=args.reference_usd,
+                )
+                describe = recheck.describe
+            result = json.dumps(summary, ensure_ascii=False, indent=2) if args.json else describe(summary)
         else:
             data = collect(args)
             result = json.dumps(data, ensure_ascii=False, indent=2) if args.json else markdown(data)
@@ -322,6 +397,8 @@ def main(argv=None):
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, RecursionError):
         print("Некорректные данные или недоступный путь. Проверьте формат и параметры.", file=sys.stderr)
         return 2
+    if args.command == "acceptance":
+        return 0 if data["verdict"] == "PASS" else 1
     if "suite" in data and (
         not data["suite"]["calls"]
         or any(r["status"] not in ("PASS", "SKIPPED") for r in data["suite"]["rows"])

@@ -1,0 +1,12 @@
+{
+  "format": "kya.acceptance/1",
+  "model": "gpt-5.4-mini",
+  "api": "responses",
+  "target": "candidate",
+  "required": ["text.json", "tool.sse"],
+  "promised": ["tool.sse", "structured.json"],
+  "settings": {
+    "max_tokens": 2048,
+    "stream_profile": "strict"
+  }
+}

@@ -1,0 +1,16 @@
+{"start":0}
+{"at":10,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":0}}
+{"at":30,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":800}}
+{"until":60}
+{"at":70,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":0}}
+{"at":90,"target":"sample-chat","outcome":"ok","total_ms":1750,"ttft_ms":1200,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":800}}
+{"until":120}
+{"at":130,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":0}}
+{"at":150,"target":"sample-chat","outcome":"ok","total_ms":1750,"ttft_ms":1200,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":800}}
+{"until":180}
+{"at":190,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":0}}
+{"at":210,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":800}}
+{"until":240}
+{"at":250,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":0}}
+{"at":270,"target":"sample-chat","outcome":"ok","total_ms":800,"ttft_ms":250,"usage":{"input_tokens":1000,"output_tokens":48,"read_tokens":800}}
+{"until":300}

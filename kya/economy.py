@@ -1,4 +1,4 @@
-"""Fixed JSON probes for cache reuse and independent, differential text accounting."""
+"""Synthetic probes for cache reuse and independent, differential text accounting."""
 
 import hashlib
 import json
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from . import contract, core, demo
 from .common import parse_json
+from .textstream import CHAT_REASONING_FIELDS
 
 CACHE = ("first", "repeat_1", "repeat_2", "control")
 TOKENS = ("short", "medium", "long")
@@ -18,6 +19,9 @@ PROMPTS = tuple(
     for size in (0, 512, 2048)
 )
 FIELDS = {"tariff", "tokenizer", "prefix_words", "gap_sec", "id_source"}
+CACHE_CASES = {"cache.json", "cache.sse"}
+TOKEN_CASES = {"tokens.json", "tokens.sse"}
+SERIES = CACHE_CASES | TOKEN_CASES
 
 
 @dataclass(frozen=True)
@@ -36,14 +40,14 @@ def configure(row, directory, counters):
     from . import billing, token_count
 
     name = row.get("case", "text.sse")
-    if name not in ("cache.json", "tokens.json") and not FIELDS.intersection(row):
+    if name not in SERIES and not FIELDS.intersection(row):
         return None
-    if name not in ("cache.json", "tokens.json", "text.json", "usage.json"):
+    if name not in SERIES and name not in ("text.json", "usage.json", "text.sse", "speed.sse"):
         raise ValueError("unsupported audit scenario")
-    if name != "cache.json" and {"gap_sec", "prefix_words"}.intersection(row):
+    if name not in CACHE_CASES and {"gap_sec", "prefix_words"}.intersection(row):
         raise ValueError("unexpected cache settings")
     words = row.get("prefix_words", 4096)
-    gap = row.get("gap_sec", 2 if name == "cache.json" else 0)
+    gap = row.get("gap_sec", 2 if name in CACHE_CASES else 0)
     if type(words) is not int or not 256 <= words <= 32768 or type(gap) is not int or not 0 <= gap <= 30:
         raise ValueError("invalid prefix length or interval")
     source = row.get("id_source", "auto")
@@ -51,7 +55,7 @@ def configure(row, directory, counters):
         raise ValueError("invalid ID source")
     tariff = billing.validate_tariff(row["tariff"]) if "tariff" in row else None
     counter, lengths = None, ()
-    if name == "tokens.json":
+    if name in TOKEN_CASES:
         spec = row["tokenizer"]
         key = json.dumps(spec, sort_keys=True)
         if key not in counters:
@@ -86,7 +90,7 @@ def _cached(api, model, prefix, step):
 
 def scenario(name, audit):
     def series(api, model, send):
-        if name == "cache.json":
+        if name in CACHE_CASES:
 
             def fresh():
                 return secrets.token_hex(16) + "\n" + " green" * audit.words
@@ -94,31 +98,35 @@ def scenario(name, audit):
             prefix = fresh()
             for step in (1, 2, 3, 4):
                 body = _cached(api, model, fresh() if step == 4 else prefix, step)
-                contract.finish(api, send(body), "KYA_OK")
+                contract.finish(api, contract.decode(api, send(body), tool=False), "KYA_OK")
         else:
             for text in PROMPTS:
                 # The output must match byte-for-byte before using a fixed token reference.
-                reply = send(contract.text_request(api, model, text))
+                reply = contract.decode(api, send(contract.text_request(api, model, text)), tool=False)
                 contract.require(contract.final_text(api, reply) == ANSWER, "incorrect_value")
 
-    return core.Scenario(name, len(CACHE if name == "cache.json" else TOKENS), series)
+    return core.Scenario(
+        name, len(CACHE if name in CACHE_CASES else TOKENS), series, stream=name.endswith(".sse")
+    )
 
 
 def synthetic(p, request, sample=None):
     """Demonstrate the accounting paths. All counts here are synthetic fixtures."""
     api = p.target.api
-    cache = request.scenario == "cache.json"
-    tokens = request.scenario == "tokens.json"
-    if not (cache or tokens):
+    cache = request.scenario in CACHE_CASES
+    tokens = request.scenario in TOKEN_CASES
+    if not (cache or tokens or p.case.stream):
         return demo.transport(request)
-    obj = demo._text(api, ANSWER if tokens else "KYA_OK", False)
+    speed = request.scenario == "speed.sse"
+    text = ANSWER if tokens or speed else "KYA_OK"
+    obj = demo._text(api, text, False)
     # Stable synthetic IDs let the offline example use a separate statement fixture.
     simulated_id = (
         f"kya-sim-{p.name}-{sample}-{request.turn}" if sample is not None else secrets.token_hex(16)
     )
     obj["responseId" if api == "gemini" else "id"] = simulated_id
-    inp = p.audit.counts[request.turn - 1] + 8 if tokens else p.audit.words + 32
-    out = p.audit.counts[-1] if tokens else 4
+    inp = p.audit.counts[request.turn - 1] + 8 if tokens else (p.audit.words if cache else 0) + 32
+    out = p.audit.counts[-1] if tokens else (159 if speed else 4)
     read = p.audit.words if cache and request.turn in (2, 3) else 0
     if api == "messages":
         write = p.audit.words if cache and not read else 0
@@ -146,6 +154,12 @@ def synthetic(p, request, sample=None):
             a + "_tokens_details": {"cached_tokens": read},
             b + "_tokens_details": {"reasoning_tokens": 0},
         }
+    if p.case.stream:
+        usage = obj["usageMetadata" if api == "gemini" else "usage"]
+        if api == "chat" and not p.include_usage:
+            usage = None
+        raw = demo._text(api, text, True, usage=usage, response_id=simulated_id)["sse"]
+        return core.Reply(200, "text/event-stream", raw)
     return core.Reply(200, "application/json", json.dumps(obj))
 
 
@@ -158,21 +172,64 @@ def id_hash(value):
         return None
 
 
+def _read_stream(p, raw):
+    from .stream import litellm_stream
+    from .stream_usage import extract
+
+    api = p.target.api
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    if p.target.stream_profile == "litellm":
+        raw, _ = litellm_stream(api, raw)
+    # Do not price a trailer from a truncated, failed or otherwise invalid stream.
+    decoded = contract.decode(api, {"content_type": "text/event-stream", "sse": raw}, tool=False)
+    return extract(api, raw), decoded
+
+
 def observation(p, turn, reply, clock, gap_ms):
     """Only numeric evidence, controlled labels and an opaque correlation hash leave this function."""
     from . import billing, meter
 
     api = p.target.api
-    stages = {"tokens.json": TOKENS, "cache.json": CACHE}.get(p.case.name, ("single",))
+    name = p.case.name
+    stages = TOKENS if name in TOKEN_CASES else CACHE if name in CACHE_CASES else ("single",)
     status = reply.status if reply else None
-    obj, success = {}, False
-    if status == 200 and reply.content_type.partition(";")[0].strip().lower() == "application/json":
+    obj, success, reasoning_seen = {}, False, False
+    if status == 200:
         try:
-            body = parse_json(reply.body)
-            if isinstance(body, dict):
-                obj = body
-                text = contract.final_text(api, obj)
-                success = text == ANSWER if p.case.name == "tokens.json" else text.strip() == "KYA_OK"
+            mime = reply.content_type.partition(";")[0].strip().lower()
+            if p.case.stream and mime == "text/event-stream":
+                obj, decoded = _read_stream(p, reply.body)
+            elif not p.case.stream and mime == "application/json":
+                raw = reply.body.decode("utf-8") if isinstance(reply.body, bytes) else reply.body
+                obj = parse_json(raw)
+                if not isinstance(obj, dict) or "sse" in obj:
+                    obj = {}
+                decoded = obj
+            else:
+                raise ValueError("unexpected response type")
+            text = contract.final_text(api, decoded)
+            if api == "chat":
+                message = decoded["choices"][0]["message"]
+                reasoning_seen = bool(decoded.get("_has_reasoning_fields")) or any(
+                    message.get(k) for k in CHAT_REASONING_FIELDS
+                )
+            elif api == "messages":
+                reasoning_seen = any(
+                    b["type"] in ("thinking", "redacted_thinking") for b in decoded["content"]
+                )
+            elif api == "responses":
+                reasoning_seen = any(
+                    item["type"] == "reasoning" and item.get("summary") for item in decoded["output"]
+                )
+            elif api == "gemini":
+                reasoning_seen = any(
+                    part.get("thought") for part in decoded["candidates"][0]["content"]["parts"]
+                )
+            if name == "speed.sse":
+                success = text.split() == ANSWER.split()
+            else:
+                success = text == ANSWER if name in TOKEN_CASES else text.strip() == "KYA_OK"
         except (TypeError, ValueError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
             pass
     request_hash = clock.request_hash if clock else None
@@ -180,7 +237,7 @@ def observation(p, turn, reply, clock, gap_ms):
     if source == "body" or (source == "auto" and not request_hash):
         request_hash = id_hash(obj.get("responseId" if api == "gemini" else "id"))
         source = "body"
-    usage = meter.normalize(api, obj, p.tokens)
+    usage = meter.normalize(api, obj, p.tokens, reasoning_seen=reasoning_seen)
     costs = billing.price(p.audit.tariff, dict(usage, api=api))
     return dict(
         usage,

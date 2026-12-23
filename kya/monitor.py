@@ -11,7 +11,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
 
-from . import core, demo, economy, economy_report, live, notify
+from . import core, demo, economy, economy_report, live, notify, quality
 from .monitor_config import SPEED_TEXT, check, parse
 from .monitor_store import Ledger, connect
 from .timing import Timing
@@ -31,11 +31,21 @@ def register(sub):
     h.add_argument("--db", type=Path, required=True)
     h.add_argument("--hours", type=int, default=24)
     h.add_argument("--target", help="Только одна метка проверки")
+    h.add_argument("--compare", action="store_true", help="Сопоставить с предыдущим окном той же длины")
     h.add_argument("--tail", type=int, default=0, help="Показать до 1000 последних измерений на метку")
     b = sub.add_parser("reconcile", allow_abbrev=False, help="Сверить тариф и локальную выписку USD")
     b.add_argument("--db", type=Path, required=True)
     b.add_argument("--statement", type=Path, required=True, help="JSON для одного подключения")
     b.add_argument("--tolerance-usd", default="0", help="Допуск USD на один запрос")
+    for cmd, title in (
+        ("reserve", "Оценить запас бюджета по локальной истории цен"),
+        ("triage", "Проверить активные сбои и состояние наблюдения"),
+    ):
+        report = sub.add_parser(cmd, allow_abbrev=False, help=title)
+        report.add_argument("--db", type=Path, required=True)
+        report.add_argument("--config", type=Path, required=True)
+        if cmd == "reserve":
+            report.add_argument("--hours", type=int, default=24)
 
 
 def _outcome(row, failure):
@@ -44,6 +54,15 @@ def _outcome(row, failure):
     if row["status"] == "PASS":
         return "ok"
     status = row["http"][-1] if row["http"] else None
+    if status == 200 and row["reason"] in (
+        "upstream_quota",
+        "upstream_access",
+        "upstream_request",
+        "upstream_unknown",
+    ):
+        return row["reason"].removeprefix("upstream_")
+    if status in (425, 499):
+        return "unknown"
     if status in (401, 403, 407):
         return "access"
     if status in (402, 429):
@@ -52,7 +71,10 @@ def _outcome(row, failure):
         return "timeout"
     if (status and status >= 500) or row["reason"] in ("upstream_error", "empty_response"):
         return "upstream"
-    if row["scenario"] in ("text.sse", "speed.sse") and row["reason"] == "invalid_stream":
+    if (
+        row["scenario"] in ("text.sse", "speed.sse", "tokens.sse", "cache.sse", "quality.sse")
+        and row["reason"] == "invalid_stream"
+    ):
         # A broken text probe is unusable even after HTTP 200. This does not assign blame.
         return "stream"
     if status and status != 200 and row["scenario"] != "reject_limit.json":
@@ -83,12 +105,15 @@ def _measure(p, key, now, block, sample=None):
     calls, failure = 0, None
     observations = []
     last_end = None
+    marks = {} if p.case.name in quality.CASES else None
 
     def exchange(request):
         nonlocal failure
         if key is None:
             if p.audit:
                 return economy.synthetic(p, request, sample)
+            if marks is not None:
+                return quality.simulated(request)
             if request.scenario == "speed.sse":
                 raw = demo._text(request.target.api, SPEED_TEXT, True)["sse"]
                 return core.Reply(200, "text/event-stream", raw)
@@ -131,11 +156,27 @@ def _measure(p, key, now, block, sample=None):
 
     if block:
         return dict(outcome=block, http=None, calls=0, reason=block, stream_tps=None, **Timing().metrics())
-    row = core.run_suite([p.target], {p.name: send}, max_calls=p.case.calls, scenarios=[p.case])["rows"][0]
+    case = p.case if marks is None else quality.scenario(p.case.name, marks)
+    row = core.run_suite([p.target], {p.name: send}, max_calls=case.calls, scenarios=[case])["rows"][0]
     reason = failure or row["reason"]
     values = _metrics(clocks, p.tokens)
+    if (
+        p.audit
+        and p.case.stream
+        and (
+            row["status"] != "PASS"
+            or any(r["usage_status"] != "ok" for r in observations)
+            or any(c.tokens != r["output_tokens"] for c, r in zip(clocks, observations))
+        )
+    ):
+        values.update(output_tokens=None, tps=None)
     rate = None
-    if p.case.name == "speed.sse" and values["output_tokens"] and row["status"] == "PASS":
+    if (
+        p.case.name == "speed.sse"
+        and values["output_tokens"]
+        and row["status"] == "PASS"
+        and (not p.audit or observations[0]["reasoning_tokens"] is not None)
+    ):
         rate = clocks[0].stream_rate()
     return dict(
         outcome=_outcome(row, failure),
@@ -144,6 +185,7 @@ def _measure(p, key, now, block, sample=None):
         http=row["http"][-1] if len(row["http"]) == calls and calls else None,
         stream_tps=rate,
         **({"economics": economy_report.series(p, observations)} if p.audit else {}),
+        **({"quality": quality.score(marks)} if marks is not None else {}),
         **values,
     )
 
@@ -155,7 +197,7 @@ def _emit(data):
 def _run(args, schedule, ledger):
     """Only this thread can reserve funds, change the schedule and publish outcomes."""
     mode = "simulate" if args.simulate else "send"
-    ledger.initialize(schedule, mode)
+    ledger.initialize(schedule, mode, now=int(time.time()))
     active = {}
     remaining = {p.name for p in schedule.probes}
     started = False
@@ -217,8 +259,25 @@ def main(args, load):
             check(1 <= args.hours <= 24 * 366 and 0 <= args.tail <= 1000)
             now = int(time.time())
             with closing(connect(args.db, read_only=True)) as db:
-                _emit(Ledger(db).report(now, now - args.hours * 3600, args.target, tail=args.tail))
+                since = now - args.hours * 3600 + int(args.compare)
+                _emit(Ledger(db).report(now, since, args.target, tail=args.tail, compare=args.compare))
             return 0
+        if args.command in ("reserve", "triage"):
+            schedule = parse(load(args.config), directory=args.config.parent)
+            now = int(time.time())
+            with closing(connect(args.db, read_only=True)) as db:
+                db.execute("BEGIN")
+                if args.command == "triage":
+                    from . import triage
+
+                    result = triage.review(db, schedule, now)
+                    _emit(result)
+                    return int(result["attention"] > 0)
+                from . import reserve
+
+                check(1 <= args.hours <= 24 * 366)
+                _emit(reserve.review(db, schedule, now - args.hours * 3600 + 1, now))
+                return 0
         check(not args.notify or args.send)
         schedule = parse(load(args.config), directory=args.config.parent)
         if not (args.simulate or args.send):

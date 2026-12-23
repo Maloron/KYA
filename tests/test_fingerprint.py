@@ -119,6 +119,16 @@ def test_errors_are_sanitized_and_changed_bank_is_refused(local, capsys):
     assert "private" not in "".join(capsys.readouterr())
 
 
+def test_changed_bank_with_same_date_is_rejected(local):
+    d = Detector(local)
+    d.challenges()
+    with (local / "data/unified_bank.json").open("a", encoding="utf-8") as file:
+        file.write(" ")
+    assert Detector(local).bank_sha256 != d.bank_sha256
+    with pytest.raises(DetectorError):
+        d.analyze(["1", "2", "3"], tag="one", model="other")
+
+
 def test_no_implicit_install_or_download(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("unexpected worker")

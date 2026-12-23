@@ -492,3 +492,192 @@ def test_invalid_usage_recovers_without_optional_thinking_split(runner, monkeypa
             runner.clock.now += 3600
         summary = runner("history")[0]["targets"][0]["economics"]
         assert summary["state"] == ("invalid_usage" if broken else "unknown")
+
+
+@pytest.mark.parametrize("api", live.DEFAULTS)
+@pytest.mark.parametrize("kind", ["cache", "tokens", "text", "speed"])
+def test_sse_audit_simulated_end_to_end(runner, api, kind):
+    doc = config(scenario="tokens.json" if kind == "tokens" else "cache.json", api=api)
+    target = doc["targets"][0]
+    target["case"] = kind + ".sse"
+    if kind in ("text", "speed"):
+        target.pop("gap_sec")
+        target.pop("prefix_words")
+    plan = runner("monitor", doc=doc)[0]["targets"][0]
+    if api == "chat":
+        assert plan["include_usage"] is True
+    result = runner("monitor", "--simulate", doc=doc)[0]
+    assert result["outcome"] == "ok"
+    stats = runner("history")[0]["targets"][0]["economics"]
+    audit = stats["latest"]
+    assert audit["signal"] == "clear" and audit["complete_usage"]
+    assert stats["priced"] == result["calls"] == {"cache": 4, "tokens": 3}.get(kind, 1)
+    if kind == "cache":
+        assert stats["warm"]["hits"] == 2 and stats["control"]["hits"] == 0
+    if kind == "tokens":
+        assert audit["counts"]["input_signal"] == audit["counts"]["output_signal"] == "no_excess"
+    rows = [{"request_hash": r["request_hash"], "amount_usd": r["expected_usd"]} for r in audit["rows"]]
+    bill = {"mode": "simulate", "target": "alpha", "first_sample": 1, "last_sample": 1, "rows": rows}
+    assert runner("reconcile", doc=bill)[0]["status"] == "match"
+
+
+def test_chat_sse_optional_usage_is_not_assumed(runner):
+    doc = config()
+    doc["targets"][0].update(case="cache.sse", include_usage=False)
+    audit = runner("monitor", "--simulate", doc=doc)[0]["economics"]
+    assert audit["signal"] == "unknown"
+    assert audit["priced"] == 0
+    stats = runner("history")[0]["targets"][0]["economics"]
+    assert stats["cache"]["missing_usage"] == 4 and stats["cache"]["hits"] is None
+
+
+@pytest.mark.parametrize("bad", ["truncated", "terminal", "wrong_mime", "trailing"])
+def test_sse_failure_does_not_confirm_a_charge(runner, monkeypatch, bad):
+    doc = config()
+    doc["targets"][0].update(case="cache.sse")
+    make = economy.synthetic
+
+    def broken(*args):
+        reply = make(*args)
+        mime, body = reply.content_type, reply.body
+        if bad == "truncated":
+            body = body.split("data: [DONE]")[0]
+        if bad == "terminal":
+            body = body.replace("[DONE]", '{"error":{"message":"private-error"}}')
+        if bad == "wrong_mime":
+            mime = "application/json"
+        if bad == "trailing":
+            body += 'data: {"usage":{}}\n\n'
+        return core.Reply(200, mime, body.encode())
+
+    monkeypatch.setattr(economy, "synthetic", broken)
+    result = runner("monitor", "--simulate", doc=doc)[0]
+    assert result["outcome"] == ("contract" if bad == "wrong_mime" else "stream")
+    assert result["calls"] == 1
+    assert result["economics"]["signal"] == "unknown" and result["economics"]["priced"] == 0
+    assert runner("history")[0]["targets"][0]["economics"]["cache"]["successful"] == 0
+
+
+@pytest.mark.parametrize("reasoning", [None, 0, 40])
+def test_messages_reasoning_requires_final_evidence(runner, monkeypatch, reasoning):
+    from kya import demo
+    from kya.stream import _events
+
+    doc = config(scenario="tokens.json", api="messages")
+    doc["targets"][0]["case"] = "tokens.sse"
+    doc["targets"][0]["tariff"]["reasoning"] = "1"
+    original = economy.synthetic
+
+    def change(*args):
+        r = original(*args)
+        frames = list(_events(r.body))
+        start = frames[0]["message"]["usage"]
+        start["output_tokens_details"] = {"thinking_tokens": 0}
+        for frame in frames[1:4]:
+            frame["index"] = 1
+        frames[1:1] = [
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": "signed"},
+            },
+            {"type": "content_block_stop", "index": 0},
+        ]
+        frames[-2]["usage"] = {"output_tokens": 199}
+        if reasoning is not None:
+            frames[-2]["usage"]["output_tokens_details"] = {"thinking_tokens": reasoning}
+        return core.Reply(200, r.content_type, demo._sse("messages", frames)["sse"])
+
+    monkeypatch.setattr(economy, "synthetic", change)
+    audit = runner("monitor", "--simulate", doc=doc)[0]["economics"]
+    assert audit["priced"] == (3 if reasoning == 40 else 0)
+    assert audit["counts"]["output_signal"] == ("no_excess" if reasoning == 40 else "unknown")
+    assert audit["signal"] == {0: "invalid_usage", None: "unknown", 40: "clear"}[reasoning]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_json_accounting_accepts_only_the_same_encoding_as_the_api_probe(runner, monkeypatch, encoding):
+    original = economy.synthetic
+
+    def malformed(*args):
+        response = original(*args)
+        return core.Reply(response.status, response.content_type, response.body.encode(encoding))
+
+    monkeypatch.setattr(economy, "synthetic", malformed)
+    run = runner("monitor", "--simulate", doc=config())[0]
+    assert run["reason"] == "malformed_response" and run["economics"]["priced"] == 0
+    stats = runner("history")[0]["targets"][0]["economics"]["cache"]
+    assert stats["successful"] == stats["valid_usage"] == 0
+
+
+@pytest.mark.parametrize("case", ["tokens.json", "tokens.sse"])
+def test_chat_unofficial_thinking_cannot_confirm_excess_or_reasoning_price(runner, monkeypatch, case):
+    from kya import demo
+    from kya.stream import _events
+
+    doc = config(scenario="tokens.json")
+    target = doc["targets"][0]
+    target["case"] = case
+    target["tariff"]["reasoning"] = "1"
+    original = economy.synthetic
+
+    def conflict(*args):
+        reply = original(*args)
+        if case == "tokens.sse":
+            frames = [frame for frame in _events(reply.body) if frame is not None]
+            frames[0]["choices"][0]["delta"]["reasoning_content"] = "private-error"
+            usage = frames[-1]["usage"]
+        else:
+            obj = json.loads(reply.body)
+            obj["choices"][0]["message"]["reasoning_content"] = "private-error"
+            usage = obj["usage"]
+        usage["completion_tokens"] += 40
+        usage["total_tokens"] += 40
+        raw = demo._sse("chat", frames)["sse"] if case == "tokens.sse" else json.dumps(obj)
+        return core.Reply(200, reply.content_type, raw)
+
+    monkeypatch.setattr(economy, "synthetic", conflict)
+    audit = runner("monitor", "--simulate", doc=doc)[0]["economics"]
+    assert audit["counts"]["output_signal"] == "unknown"
+    assert audit["counts"]["input_signal"] == "no_excess"
+    assert audit["cost_statuses"] == {"unknown_split": 3}
+    assert audit["priced"] == 0 and audit["signal"] == "unknown"
+
+
+@pytest.mark.parametrize("problem", ["total", "terminal", "none", "reasoning"])
+def test_audited_stream_speed_requires_usable_counts(runner, monkeypatch, problem):
+    doc = config()
+    target = doc["targets"][0]
+    target.pop("gap_sec")
+    target.pop("prefix_words")
+    target["case"] = "speed.sse"
+    monkeypatch.setenv("KYA_MONITOR_KEY_SAMPLE", "fixture-key")
+    p = parse(doc, directory=ROOT).probes[0]
+
+    def post(req, ep, key, cap, *, timing, timeout):
+        body = economy.synthetic(p, req).body
+        if problem == "total":
+            body = body.replace('"total_tokens": 191', '"total_tokens": 123')
+        elif problem == "terminal":
+            body = body.replace("[DONE]", '{"error":{"message":"private-error"}}')
+        elif problem == "reasoning":
+            body = body.replace('"delta": {"content"', '"delta": {"reasoning": "private-error", "content"')
+        timing.started = 0
+        timing.headers = 0.1
+        for i, frame in enumerate(body.split("\n\n"), 1):
+            timing._frame("chat", (frame + "\n\n").encode(), i)
+        timing.ended = i
+        return core.Reply(200, "text/event-stream", body.encode())
+
+    monkeypatch.setattr(live, "_post", post)
+    r = runner("monitor", "--send", doc=doc)[0]
+    assert r["outcome"] == ("stream" if problem == "terminal" else "ok")
+    assert r["ttft_ms"] == 1000 and r["headers_ms"] == 100
+    if problem == "none":
+        assert r["stream_tps"] == 158 and r["output_tokens"] == 159 and r["tps"] > 0
+    elif problem == "reasoning":
+        assert r["stream_tps"] is None and r["output_tokens"] == 159 and r["tps"] > 0
+        assert r["economics"]["priced"] == 1
+    else:
+        assert r["stream_tps"] is r["output_tokens"] is r["tps"] is None
+        assert r["economics"]["priced"] == 0

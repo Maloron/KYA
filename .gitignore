@@ -22,6 +22,13 @@ __pycache__/
 !kya/models.json
 !monitor.example.json
 !economy.example.json
+!quality.example.json
+!/cadence.example.json
+!acceptance.example.json
+!judge.example.json
+!observe.example.json
+*.ndjson
+!observe.example.ndjson
 !statement.example.json
 !counts.o200k.example.json
 !counts.cl100k.example.json

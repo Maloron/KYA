@@ -104,10 +104,15 @@ def _normalize(api, reply, cap):
     }
 
 
-def normalize(api, reply, cap):
+def normalize(api, reply, cap, *, reasoning_seen=False):
     """A missing field stays unknown. Never reuse partial counts for invalid usage."""
     try:
-        return _normalize(api, reply, cap)
+        row = _normalize(api, reply, cap)
+        if reasoning_seen and row["reasoning_tokens"] == 0:
+            # Nonstandard Chat fields are ambiguous. Keep the known total, not a guessed split.
+            require(api == "chat", "conflicting_reasoning")
+            row["reasoning_tokens"] = None
+        return row
     except Inconclusive:
         return dict(_EMPTY, usage_status="missing")
     except Violation:

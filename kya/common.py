@@ -8,8 +8,10 @@ import re
 def label(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", value):
         raise ValueError("invalid label")
-    if "://" in value or re.search(
-        r"(?i)(?:^|[/.:_-])(?:sk-|bearer|gh[pousr]_|github_pat_|AIza|AKIA)", value
+    if (
+        ":/" in value
+        or {".", ".."}.intersection(value.split("/"))
+        or re.search(r"(?i)(?:^|[/.:_-])(?:sk-|bearer|gh[pousr]_|github_pat_|AIza|AKIA)", value)
     ):
         raise ValueError("sensitive label")
     return value

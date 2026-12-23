@@ -30,17 +30,22 @@ def _object(raw):
     return value
 
 
-def _events(body):
+def _events(body, *, diagnostic=False):
+    """Error frames are readable only during diagnosis of an already rejected stream."""
     data, event = [], ""
     for line in io.StringIO(body.removeprefix("\ufeff"), newline=None):
         line = line.removesuffix("\n")
         if line:
             field, _, value = line.partition(":")
             if field == "event":
+                if diagnostic:
+                    _require(not event and value.strip())
                 event = value.removeprefix(" ")
-                _require(event != "error")
+                _require(diagnostic or event != "error")
             elif field == "data":
                 data.append(value.removeprefix(" "))
+            elif diagnostic:
+                _require(field in ("", "id", "retry"))
             continue
         if data:
             raw = "\n".join(data)
@@ -49,9 +54,14 @@ def _events(body):
                 yield None
             else:
                 obj = _object(raw)
-                _require(event in ("", "message", obj.get("type")))
-                _require(obj.get("error") is None and obj.get("type") != "error")
+                if diagnostic and event == "error":
+                    _require(obj.get("type") == "error" or ("type" not in obj and "error" in obj))
+                else:
+                    _require(event in ("", "message", obj.get("type")))
+                _require(diagnostic or (obj.get("error") is None and obj.get("type") != "error"))
                 yield obj
+        elif diagnostic:
+            _require(not event)
         data, event = [], ""
     _require(not data and not event)
 

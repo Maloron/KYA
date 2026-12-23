@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from . import contract
 from .common import label, parse_json
 from .stream import litellm_stream
+from .stream_errors import failure_reason, json_failure_reason
 
 
 @dataclass(frozen=True)
@@ -179,6 +180,10 @@ def _diagnostic(case, error, fallback):
         "http_status",
         "wrong_content_type",
         "upstream_error",
+        "upstream_access",
+        "upstream_quota",
+        "upstream_request",
+        "upstream_unknown",
         "wrong_item_count",
         "incorrect_value",
         "schema_mismatch",
@@ -287,13 +292,23 @@ def _check(target, case, transport, *, skip=None):
             if target.stream_profile == "litellm":
                 try:
                     raw, notes = litellm_stream(target.api, raw)
-                except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
-                    raise contract.Violation("invalid_stream") from None
+                except (
+                    AttributeError,
+                    IndexError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    RecursionError,
+                    OverflowError,
+                ):
+                    raise contract.Violation(failure_reason(target.api, raw)) from None
                 for note in notes:
                     row.setdefault("stream_adjustments", []).append({"turn": row["calls"], "kind": note})
             return {"content_type": mime, "sse": raw}
         parsed = parse_json(raw)
         contract.require(isinstance(parsed, dict) and "sse" not in parsed, "invalid_json_object")
+        if not case.rejection and parsed.get("error") is not None:
+            raise contract.Violation(json_failure_reason(target.api, parsed))
         return parsed
 
     try:

@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import baseline, catalog, contract, core, economy, extended, live
+from . import baseline, catalog, contract, core, economy, extended, live, quality
 from .common import label
 
 
@@ -47,6 +47,7 @@ class Probe:
     min_stream_tps: int | None
     signature: str
     audit: economy.Audit | None = None
+    utc_offset_sec: int | None = None
 
     @property
     def name(self):
@@ -65,10 +66,26 @@ class Schedule:
 
     def plan(self):
         rows = []
-        total = 0
+        daily_calls, daily_cost = [0] * 7, [0] * 7
+        peak_calls, peak_cost = [0] * 7, [0] * 7
         for p in self.probes:
-            calls = ((86400 + p.interval - 1) // p.interval) * p.case.calls
-            total += p.reserve * calls
+            calls = maximum = 0
+            for day in range(7):
+                if p.utc_offset_sec is not None and 604800 % p.interval == 0:
+                    # Days from the Unix epoch. Only combine slots on the same UTC day.
+                    first = (p.utc_offset_sec - day * 86400) % p.interval
+                    regular = len(range(first, 86400, p.interval)) * p.case.calls
+                    # At midnight a delayed slot merges into the first regular slot.
+                    peak = regular + (p.case.calls if first else 0)
+                else:
+                    # Unknown or shifting phase. Keep the existing conservative limits.
+                    regular = ((86400 + p.interval - 1) // p.interval) * p.case.calls
+                    peak = (1 + (86399 + p.interval - 1) // p.interval) * p.case.calls
+                calls, maximum = max(calls, regular), max(maximum, peak)
+                daily_calls[day] += regular
+                daily_cost[day] += p.reserve * regular
+                peak_calls[day] += peak
+                peak_cost[day] += p.reserve * peak
             rows.append(
                 {
                     "target": p.name,
@@ -76,30 +93,47 @@ class Schedule:
                     "model": p.target.model,
                     "case": p.case.name,
                     "interval_sec": p.interval,
+                    **({"utc_offset_sec": p.utc_offset_sec} if p.utc_offset_sec is not None else {}),
                     "max_tokens": p.tokens,
                     **(
                         {"prefix_words": p.audit.words, "gap_sec": p.audit.gap}
-                        if p.case.name == "cache.json"
+                        if p.case.name in economy.CACHE_CASES
                         else {}
                     ),
                     **(
                         {"counter": p.audit.counter_kind, "counts": p.audit.counts}
-                        if p.case.name == "tokens.json"
+                        if p.case.name in economy.TOKEN_CASES
                         else {}
                     ),
-                    "max_calls_per_day": calls,
+                    **(
+                        {"include_usage": p.include_usage}
+                        if p.case.stream and p.target.api == "chat"
+                        else {}
+                    ),
+                    **(
+                        {"quality_version": quality.VERSION, "tasks": p.case.calls}
+                        if p.case.name in quality.CASES
+                        else {}
+                    ),
+                    "planned_calls_per_day": calls,
+                    "max_calls_per_day": maximum,
+                    "max_reserve_per_day_usd": usd(p.reserve * maximum),
                     "reserve_per_day_usd": usd(p.reserve * calls),
                 }
             )
+        planned, total = max(daily_calls), max(daily_cost)
+        maximum, upper = max(peak_calls), max(peak_cost)
         return {
             "mode": "plan",
             "targets": rows,
             "daily_budget_usd": usd(self.budget),
             "daily_calls": self.calls,
-            "planned_calls": sum(r["max_calls_per_day"] for r in rows),
+            "planned_calls": planned,
             "planned_reserve_usd": usd(total),
-            "would_exceed_budget": total > self.budget
-            or sum(r["max_calls_per_day"] for r in rows) > self.calls,
+            "would_exceed_budget": total > self.budget or planned > self.calls,
+            "max_calls_per_day": maximum,
+            "max_reserve_usd": usd(upper),
+            "could_exceed_budget": upper > self.budget or maximum > self.calls,
         }
 
 
@@ -109,6 +143,7 @@ _FIELDS = {
     "model",
     "case",
     "interval_sec",
+    "utc_offset_sec",
     "timeout_sec",
     "max_tokens",
     "matrix",
@@ -161,9 +196,11 @@ def _probe(row, cases, matrix, directory, counters):
         check(isinstance(key_env, str) and re.fullmatch(r"KYA_MONITOR_KEY_[A-Z0-9_]{1,48}", key_env))
         endpoint = replace(endpoint, env=key_env)
     speed = row.get("case") == "speed.sse"
-    series = row.get("case") in ("tokens.json", "cache.json")
+    series = row.get("case") in economy.SERIES
     audit = economy.configure(row, directory, counters)
-    name = "text.json" if series else row.get("case", "text.sse")
+    name = row.get("case", "text.sse")
+    if series or name in quality.CASES:
+        name = "text." + name.partition(".")[2]
     case = cases["text.sse" if speed else name]
     use_matrix = row.get("matrix", False)
     check(type(use_matrix) is bool)
@@ -177,7 +214,9 @@ def _probe(row, cases, matrix, directory, counters):
         case = core.Scenario("speed.sse", 1, _speed, stream=True)
     if series:
         case = economy.scenario(row["case"], audit)
-    include_usage = row.get("include_usage", False)
+    if row.get("case") in quality.CASES:
+        case = quality.scenario(row["case"])
+    include_usage = row.get("include_usage", audit is not None and case.stream and api == "chat")
     check(type(include_usage) is bool and (not include_usage or (case.stream and api == "chat")))
     check("max_ttft_ms" not in row or case.stream)
     if "min_stream_tps" in row:
@@ -193,6 +232,8 @@ def _probe(row, cases, matrix, directory, counters):
         check("max_tokens" not in row)
     # Store only a digest of route/config. Never persist URLs, key names or key values.
     settings = dict(row, reserve_usd_per_call=micros(row["reserve_usd_per_call"]))
+    if case.name in quality.CASES:
+        settings["quality_version"] = quality.VERSION
     if audit and audit.counts:
         check(tokens >= audit.counts[-1])
     if audit and audit.counter_digest:
@@ -200,12 +241,13 @@ def _probe(row, cases, matrix, directory, counters):
     signature = hashlib.sha256(
         json.dumps([baseline.CONTRACT, settings, rule], sort_keys=True).encode()
     ).hexdigest()
+    interval = integer(row["interval_sec"], 5, 604800 if case.name in quality.CASES else 86400)
     return Probe(
         target,
         case,
         endpoint,
         micros(row["reserve_usd_per_call"]),
-        integer(row["interval_sec"], 5, 86400),
+        interval,
         integer(row.get("timeout_sec", 60), 1, 300),
         tokens,
         include_usage,
@@ -214,6 +256,7 @@ def _probe(row, cases, matrix, directory, counters):
         row.get("min_stream_tps"),
         signature,
         audit,
+        integer(row["utc_offset_sec"], 0, interval - 1) if "utc_offset_sec" in row else None,
     )
 
 

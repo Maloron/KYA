@@ -63,11 +63,11 @@ def series(p, rows):
         signal = "invalid_usage"
     elif not data["complete_usage"]:
         signal = "unknown"
-    if p.case.name == "cache.json":
+    if p.case.name in economy.CACHE_CASES:
         state = data["cache_status"] = _cache_signal(rows)
         if signal == "clear":
             signal = {"reuse": "clear", "no_reuse": "no_reuse"}.get(state, "unknown")
-    if p.case.name == "tokens.json":
+    if p.case.name in economy.TOKEN_CASES:
         checks = data["counts"] = economy.assess_tokens(p.target.api, rows, p.audit)
         signals = (checks["input_signal"], checks["output_signal"])
         if "suspected_excess" in signals:
@@ -156,7 +156,7 @@ def summary(db, target, since, now, tail):
         "overrun_runs": sum(r["reserve_overrun_micros"] > 0 for r in runs),
         "cache": _cache(good, target["api"]),
     }
-    if target["scenario"] == "cache.json":
+    if target["scenario"] in economy.CACHE_CASES:
         result["cache_statuses"] = dict(Counter(r["cache_status"] for r in runs))
         for key, phases in (
             ("initial", ("first",)),

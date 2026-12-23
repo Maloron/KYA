@@ -99,6 +99,11 @@ def test_plan_no_effects(run):
         {"key": "fixture-key"},
         {"interval_sec": True},
         {"interval_sec": 0},
+        {"utc_offset_sec": -1},
+        {"utc_offset_sec": 60},
+        {"utc_offset_sec": False},
+        {"utc_offset_sec": 0.1},
+        {"utc_offset_sec": None},
         {"timeout_sec": 0},
         {"max_tokens": 8193},
         {"base_url": "https://provider.example/v1"},
@@ -168,6 +173,39 @@ def test_watch_waits_for_due_without_catchup(run, clock):
     clock.sleep = sleep
     rows = run(config(), "--simulate", "--watch", code=130)
     assert [r["at"] for r in rows] == [START, START + 60]
+
+
+def test_utc_slots_round_up_then_keep_phase_through_late_restarts(run, clock):
+    doc = config(BASE | {"utc_offset_sec": 12})
+    clock.now = START + 13
+    assert run(doc)[0]["targets"][0]["utc_offset_sec"] == 12
+    assert run(doc, "--simulate")[0]["next_at"] == START + 72
+    clock.now = START + 73
+    assert run(doc, "--simulate")[0]["at"] == START + 73
+    assert run(doc, "--simulate")[0]["next_at"] == START + 132
+    clock.now = START + 193
+    assert run(doc, "--simulate")[0]["missed"] == 1
+    assert run(doc, "--simulate")[0]["next_at"] == START + 252
+    run(config(BASE | {"utc_offset_sec": 13}), "--simulate", code=2)
+
+
+def test_aligned_first_run_includes_exact_boundary_and_leaves_existing_defaults(run, clock):
+    clock.now = START + 12
+    doc = config(BASE | {"utc_offset_sec": 12}, BASE | {"id": "test-b"})
+    assert "utc_offset_sec" not in run(doc)[0]["targets"][1]
+    assert [r["at"] for r in run(doc, "--simulate")] == [START + 12, START + 12]
+
+
+def test_midnight_slot_absorbs_previous_delay_and_relative_intervals_keep_their_reserve():
+    daily = BASE | {"interval_sec": 28_800}
+    weekly = BASE | {"case": "quality.json", "interval_sec": 604_800}
+    for probe, count, peak in [(daily, 3, 4), (weekly, 8, 16)]:
+        regular = parse(config(probe)).plan()
+        midnight = parse(config(probe | {"utc_offset_sec": 0})).plan()
+        later = parse(config(probe | {"utc_offset_sec": 1})).plan()
+        assert regular["planned_calls"] == midnight["planned_calls"] == count
+        assert midnight["max_calls_per_day"] == count
+        assert later["max_calls_per_day"] == regular["max_calls_per_day"] == peak
 
 
 @pytest.mark.parametrize("limit", [{"calls": 2}, {"budget": "0.002"}])

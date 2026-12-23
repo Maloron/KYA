@@ -1,0 +1,55 @@
+{
+  "format": "kya.judge/1",
+  "cases": [
+    {
+      "id": "c01", "candidate": "A",
+      "humans": [{"id": "h1", "order": "AB", "pick": "first"}, {"id": "h2", "order": "BA", "pick": "second"}],
+      "judge": {"AB": "first", "BA": "second"}
+    },
+    {
+      "id": "c02", "candidate": "B",
+      "humans": [{"id": "h1", "order": "AB", "pick": "first"}, {"id": "h2", "order": "BA", "pick": "second"}],
+      "judge": {"AB": "second", "BA": "first"}
+    },
+    {
+      "id": "c03", "candidate": "A",
+      "humans": [{"id": "h1", "order": "BA", "pick": "second"}, {"id": "h2", "order": "AB", "pick": "first"}],
+      "judge": {"AB": "second", "BA": "first"}
+    },
+    {
+      "id": "c04", "candidate": "B",
+      "humans": [{"id": "h1", "order": "AB", "pick": "tie"}, {"id": "h2", "order": "BA", "pick": "tie"}],
+      "judge": {"AB": "tie", "BA": "tie"}
+    },
+    {
+      "id": "c05", "candidate": "B",
+      "humans": [{"id": "h1", "order": "BA", "pick": "second"}, {"id": "h2", "order": "AB", "pick": "first"}],
+      "judge": {"AB": "first", "BA": "first"}
+    },
+    {
+      "id": "c06", "candidate": "A",
+      "humans": [{"id": "h1", "order": "BA", "pick": "first"}, {"id": "h2", "order": "AB", "pick": "first"}],
+      "judge": {"AB": "second", "BA": "second"}
+    },
+    {
+      "id": "c07", "candidate": "B",
+      "humans": [{"id": "h1", "order": "AB", "pick": "second"}, {"id": "h2", "order": "BA", "pick": "first"}],
+      "judge": {"AB": "tie", "BA": "first"}
+    },
+    {
+      "id": "c08", "candidate": "A",
+      "humans": [{"id": "h1", "order": "AB", "pick": "first"}, {"id": "h2", "order": "BA", "pick": "second"}],
+      "judge": {"AB": "first", "BA": null}
+    },
+    {
+      "id": "c09", "candidate": "A",
+      "humans": [{"id": "h1", "order": "BA", "pick": null}, {"id": "h2", "order": "AB", "pick": "first"}],
+      "judge": {"AB": "first", "BA": "first"}
+    },
+    {
+      "id": "c10", "candidate": "B",
+      "humans": [{"id": "h1", "order": "AB", "pick": "tie"}, {"id": "h2", "order": "BA", "pick": "tie"}],
+      "judge": {"AB": "second", "BA": "first"}
+    }
+  ]
+}

@@ -7,6 +7,7 @@ from jsonschema import Draft202012Validator
 
 from .common import label, parse_json
 from .stream import assemble, litellm_stream
+from .stream_errors import failure_reason
 
 APIS = ("messages", "chat", "responses", "gemini")
 TOOL = "lookup_order"
@@ -300,6 +301,9 @@ def decode(api, reply, *, tool, parallel=False):
     except _STREAM_ERRORS:
         if api in ("chat", "responses") and _parses_with_litellm(api, reply["sse"], parse):
             raise LiteLLMFraming("invalid_stream") from None
+        mime = reply.get("content_type")
+        if isinstance(mime, str) and mime.partition(";")[0].strip().lower() == "text/event-stream":
+            raise Violation(failure_reason(api, reply["sse"])) from None
         raise Violation("invalid_stream") from None
 
 

@@ -1,5 +1,6 @@
 """Opt-in, offline Dubias adapter. Use only a trusted local SDK and reference bank."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -39,6 +40,18 @@ def _offline(event, args):
         raise PermissionError("offline")
 
 
+def _bank_digest(data):
+    """Bind the pair of bank files even when their build timestamps are identical."""
+    digest = hashlib.sha256()
+    for name in ("unified_bank.json", "shared_detector.bin"):
+        part = hashlib.sha256()
+        with (data / name).open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                part.update(block)
+        digest.update(part.digest())
+    return digest.hexdigest()
+
+
 def _worker(request):
     root = Path.cwd()
     sys.path.insert(0, str(root / _SDK))
@@ -49,10 +62,13 @@ def _worker(request):
     if request["op"] == "generate":
         return [[c["prompt"], c["expected_count"]] for c in lmfpd.generate_challenges(3)]
     data = root / "data"
+    digest = _bank_digest(data)
+    if request["op"] == "score" and digest != request["bank_sha256"]:
+        raise ValueError
     detector = lmfpd.load(source=str(data))
     if request["op"] == "inspect":
         bank = json.loads((data / "unified_bank.json").read_bytes())
-        return detector.built_at, [m["id"] for m in bank["models"]]
+        return detector.built_at, [m["id"] for m in bank["models"]], digest
     if request["op"] != "score" or request["built_at"] != detector.built_at:
         raise ValueError
     result = detector.analyze(request["outputs"], strict=True)
@@ -93,13 +109,16 @@ def _call(root, op, **args):
 class _Scorer:
     """Expose the SDK's strict analyze method to the existing score validator."""
 
-    def __init__(self, root, built_at, models):
+    def __init__(self, root, built_at, models, bank_sha256):
         self.root, self.built_at, self.models = root, built_at, models
+        self.bank_sha256 = bank_sha256
 
     def analyze(self, outputs, *, strict):
         if not strict:
             raise DetectorError("Нужны три ответа для строгой проверки.")
-        result = _call(self.root, "score", built_at=self.built_at, outputs=outputs)
+        result = _call(
+            self.root, "score", built_at=self.built_at, outputs=outputs, bank_sha256=self.bank_sha256
+        )
         if result["decision"] == "scored":
             ranked = [r["model"] for r in result["results"]]
             if len(ranked) != len(self.models) or set(ranked) != self.models:
@@ -127,7 +146,7 @@ class Detector:
                 file = (self._root / name).resolve(strict=True)
                 if not file.is_relative_to(self._root) or not file.is_file():
                     raise ValueError
-            built_at, models = _call(self._root, "inspect")
+            built_at, models, self.bank_sha256 = _call(self._root, "inspect")
             datetime.fromisoformat(built_at.replace("Z", "+00:00"))
             self.built_at = built_at
             self._models = {label(m) for m in models}
@@ -191,7 +210,10 @@ class Detector:
         batch = [{"text": s, "expected_count": n} for s, n in zip(outputs, self._counts)]
         try:
             return dubias.analyze(
-                _Scorer(self._root, self.built_at, self._models), batch, tag=tag, model=target
+                _Scorer(self._root, self.built_at, self._models, self.bank_sha256),
+                batch,
+                tag=tag,
+                model=target,
             )
         except DetectorError:
             raise

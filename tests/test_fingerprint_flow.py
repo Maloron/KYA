@@ -10,6 +10,7 @@ from kya.fingerprint import DetectorError
 
 class Fake:
     built_at = "2026-01-01T00:00:00Z"
+    bank_sha256 = "7" * 64
     available = True
     broken = False
 
@@ -48,10 +49,14 @@ def spy(monkeypatch):
 
     def ask(target, endpoint, key, prompt, max_tokens):
         det.calls.append((target.name, prompt, max_tokens))
+        if det.http == 200:
+            endpoint.observations["fingerprint"].observe({}, b"{}")
         return det.http, "private sample" if det.http == 200 else ""
 
     def post(req, ep, key, cap):
         det.calls.append((req.target.name, req.scenario, cap))
+        if det.code == 200:
+            ep.observations["api"].observe({}, b"{}")
         data = {
             "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "KYA_OK"}}]
         }
@@ -78,12 +83,74 @@ def output(capsys):
 GATEWAY = ("--base-url", "https://api.example/v1", "--route-tag", "lab")
 
 
+@pytest.mark.parametrize("extra", [(), ("--fingerprint-only",)])
+def test_identity_reads_real_cli_format_without_new_calls(spy, capsys, tmp_path, extra):
+    files = []
+    for i in range(3):
+        path = str(tmp_path / f"report-{i}.json")
+        assert cli(*GATEWAY, *extra, "--send", "--max-calls", "4", "--out", path) == 0
+        files.append(path)
+    calls = len(spy.calls)
+    assert main(["identity", "--report", *files, "--json"]) == 0
+    result = output(capsys)
+    assert result["verdict"] == "REPEATED_SIGNAL" and result["bank_binding"] == "sha256"
+    assert result["alternatives"] == {"other": 3}
+    assert main(["identity", "--report", files[0], "--report", *files[1:], "--json"]) == 0
+    assert output(capsys) == result
+    for extra_flag in ("--control", "--dubias"):
+        with pytest.raises(SystemExit) as exc:
+            main(["identity", "--report", *files, extra_flag, "unused"])
+        assert exc.value.code == 2
+    assert main(["identity", "--report", *files]) == 0
+    assert "REPEATED_SIGNAL" in capsys.readouterr().out
+    assert main(["identity", "--report", *files, files[0]]) == 2
+    assert len(spy.calls) == calls
+
+
 def test_plan_and_limit(spy, capsys):
     assert cli(*GATEWAY, "--compare") == 0
     data = output(capsys)
     assert data["plan"]["max_calls"] == 8 and data["plan"]["fingerprint"]["max_calls"] == 6
     assert cli(*GATEWAY, "--compare", "--max-calls", "7", "--send") == 2
     assert not spy.calls
+
+
+def test_identity_rejects_mixed_auth_without_changing_the_route_hash(spy, capsys):
+    from kya import identity
+
+    reports = []
+    for mode in ("native", "bearer", "native"):
+        assert (
+            main(
+                [
+                    "live",
+                    "--api",
+                    "messages",
+                    "--model",
+                    "sample-model",
+                    *GATEWAY,
+                    "--gateway-auth",
+                    mode,
+                    "--dubias-root",
+                    "fixture-sdk",
+                    "--fingerprint-only",
+                    "--send",
+                    "--max-calls",
+                    "3",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        data = output(capsys)
+        assert data["plan"]["fingerprint"]["auth_mode"] == mode
+        reports.append(data)
+    assert len({doc["run"]["route_hash"] for doc in reports}) == 1
+    with pytest.raises(ValueError, match="авторизации"):
+        identity.summarize(reports)
+    reports[1]["plan"]["fingerprint"].pop("auth_mode")
+    with pytest.raises(ValueError):
+        identity.summarize(reports)
 
 
 def test_compare_uses_same_three_challenges_and_imports(spy, capsys):

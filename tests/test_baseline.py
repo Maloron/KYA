@@ -18,10 +18,16 @@ PAIR = ("--case", "text.json", "--case", "text.sse")
 
 @pytest.fixture
 def run(monkeypatch, capsys):
+    def post(req, endpoint, *_):
+        reply = demo.transport(req)
+        if reply.status == 200:
+            endpoint.observations["api"].observe({}, b"{}")
+        return reply
+
     for env in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "KYA_GATEWAY_KEY"):
         monkeypatch.setenv(env, "fixture-" + env.lower())
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: pytest.fail("network"))
-    monkeypatch.setattr(live, "_post", lambda req, *_: demo.transport(req))
+    monkeypatch.setattr(live, "_post", post)
 
     def capture(*extra, api="chat", model="gpt-4.1-mini", code=0):
         args = ["live", "--api", api, "--model", model, *extra, "--max-calls", "80", "--json", "--send"]
@@ -43,6 +49,55 @@ def test_extended_every_protocol_and_expected_rejection(run, api):
     assert all(r["confirmed"] for r in result["scenarios"].values())
     other = run(*GW, *args, api=api, model="model-a")
     assert baseline.assess(result, other)["counts"] == {"MATCH": 27}
+
+
+def test_gateway_control_does_not_pool_platforms(run):
+    a = [run(*CONTROL, "--platform", "azure") for _ in range(3)]
+    assert baseline.build(a, gateway_control=True)["platform"] == "azure"
+    with pytest.raises(ValueError):
+        baseline.build([*a[:2], run(*CONTROL, "--platform", "openai")], gateway_control=True)
+
+
+def test_gateway_control_rejects_the_official_endpoint(run):
+    args = ("--base-url", "https://api.openai.com/v1", "--route-tag", "a", "--compare")
+    reports = [run(*args) for _ in range(3)]
+    assert baseline.build(reports)["source"] == "official"
+    with pytest.raises(baseline.EvidenceError, match="прямым API"):
+        baseline.build(reports, gateway_control=True)
+
+
+def test_gateway_control_accepts_legacy_utc_reports(run):
+    docs = [run(*CONTROL) for _ in range(3)]
+    for doc in docs:
+        doc.pop("hosting")
+    docs[0]["run"]["at"] = "2020-01-01T00:00:00Z"
+    ref = baseline.build(docs, gateway_control=True)
+    assert ref["runs"][0]["at"] == "2020-01-01T00:00:00+00:00"
+
+
+def test_gateway_control_checks_hosting_across_runs_and_channels(run):
+    docs = [run(*CONTROL, "--platform", "azure", "--compare") for _ in range(3)]
+    docs[1]["hosting"]["candidate"]["api"].update(signals={"azure.headers": 1}, hint="azure_possible")
+    assert "hosting" not in baseline.build(docs, gateway_control=True)
+    last = docs[2]
+    last["plan"]["fingerprint"] = {"available": True, "model": last["model"], "max_calls": 6}
+    last["plan"]["max_calls"] += 6
+    last["scores"] = [{"model": last["model"], "tag": t, "statuses": [200] * 3} for t in ("a", "reference")]
+    last["calls"] += 6
+    last["hosting"]["reference"]["fingerprint"]["http_200"] = 3
+    last["hosting"]["candidate"]["fingerprint"].update(
+        http_200=3, signals={"bedrock.message_id": 1}, hint="bedrock_possible"
+    )
+    assert baseline._hosting(docs, "reference") == "unknown"
+    assert baseline._hosting(docs, "candidate") == "conflicting"
+    with pytest.raises(baseline.EvidenceError, match="площадки"):
+        baseline.build(docs, gateway_control=True)
+    docs[1].pop("hosting")
+    with pytest.raises(baseline.EvidenceError, match="площадки"):
+        baseline.build(docs, gateway_control=True)
+    last["hosting"]["candidate"]["fingerprint"]["http_200"] = 2
+    with pytest.raises(ValueError):
+        baseline._hosting(docs, "candidate")
 
 
 def test_only_independent_official_runs_are_accepted_by_default(run):
@@ -175,7 +230,8 @@ def test_switching_auth_does_not_prove_a_different_route(run):
 def test_skip_failure_no_coverage_and_no_untrusted_strings(run, monkeypatch):
     known = [run(*PAIR) for _ in range(3)]
 
-    def error(req, *_):
+    def error(req, endpoint, *_):
+        endpoint.observations["api"].observe({}, b"{}")
         if req.stream:
             return demo.transport(req)
         return Reply(200, "application/json", b'{"error":{"message":"private-body"}}')

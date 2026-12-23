@@ -1,0 +1,17 @@
+{
+  "format": "kya.observe/1",
+  "window_sec": 60,
+  "min_samples": 2,
+  "targets": [
+    {
+      "id": "sample-chat",
+      "api": "chat",
+      "model": "sample-model",
+      "scenario": "text-stream",
+      "max_failure_pct": 10,
+      "max_unavailable_pct": 5,
+      "max_p95_total_ms": 2000,
+      "max_p95_ttft_ms": 500
+    }
+  ]
+}

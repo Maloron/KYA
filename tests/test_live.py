@@ -94,6 +94,7 @@ def wire(monkeypatch, capsys):
             }
             return SimpleNamespace(
                 status=status,
+                headers=getattr(state, "gateway_headers", {}) if self.host == "gateway.example" else {},
                 getheader=lambda name, default=None: headers.get(name.lower(), default),
                 read=io.BytesIO(raw.encode()).read,
             )
@@ -107,6 +108,30 @@ def wire(monkeypatch, capsys):
         assert call.closed
         assert all(value not in call.path + json.dumps(call.body) for value in AUTH.values())
     sanitized("".join(capsys.readouterr()))
+
+
+def test_platform_is_local_and_clues_are_isolated_by_side(wire, capsys):
+    os.environ.update(AUTH)
+    wire.gateway_headers = {"Apim-Request-Id": "private-body", "X-Ms-Region": "private-body"}
+    options = (*COMPARE, "--route-tag", "a", "--platform", "azure")
+    assert cli(*options, "--max-calls", "2", "--send", "--json") == 0
+    result = capsys.readouterr().out
+    sanitized(result)
+    data = json.loads(result)
+    assert data["run"]["platform"] == "azure"
+    assert data["hosting"]["candidate"]["api"] == {
+        "http_200": 1,
+        "signals": {"azure.headers": 1},
+        "hint": "azure_possible",
+    }
+    assert data["hosting"]["reference"]["api"] == {"http_200": 1, "signals": {}, "hint": "unknown"}
+    assert len(wire.calls) == 2 and wire.calls[0].body == wire.calls[1].body
+    assert all("azure" not in json.dumps(c.headers) for c in wire.calls)
+    wire.status = 400
+    assert cli(*options, "--max-calls", "2", "--send", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["hosting"]["candidate"]["api"]["http_200"] == 0
+    assert cli("--platform", "azure", "--send") == 2
+    assert len(wire.calls) == 4
 
 
 def test_default_is_an_offline_plan_without_credentials(wire, capsys):

@@ -14,6 +14,7 @@ def prepare(args, targets, budget):
     budget["fingerprint"] = {
         "available": available,
         "bank": detector.built_at,
+        "bank_sha256": detector.bank_sha256,
         "max_calls": extra,
         "max_tokens": args.max_tokens,
     }

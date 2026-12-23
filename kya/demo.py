@@ -130,7 +130,7 @@ def _sse(api, frames):
     }
 
 
-def _text(api, text, stream):
+def _text(api, text, stream, *, usage=None, response_id=None):
     if api == "chat":
         if not stream:
             msg = {"role": "assistant", "content": text}
@@ -140,6 +140,10 @@ def _text(api, text, stream):
             for p in (text[:3], text[3:])
         ]
         frames.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+        if response_id:
+            frames[0]["id"] = response_id
+        if usage:
+            frames.append({"choices": [], "usage": usage})
     elif api == "messages":
         if not stream:
             return {
@@ -155,6 +159,12 @@ def _text(api, text, stream):
             {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
             {"type": "message_stop"},
         ]
+        if usage:
+            initial = {
+                k: v for k, v in usage.items() if not k.startswith("output_tokens") and k != "total_tokens"
+            }
+            frames[0]["message"].update(id=response_id, usage=dict(initial, output_tokens=1))
+            frames[-2]["usage"] = {k: v for k, v in usage.items() if k not in initial}
     elif api == "responses":
         msg = {
             "type": "message",
@@ -163,6 +173,8 @@ def _text(api, text, stream):
             "content": [{"type": "output_text", "text": text}],
         }
         reply = {"status": "completed", "output": [msg]}
+        if usage:
+            reply.update(id=response_id, usage=usage)
         if not stream:
             return reply
         frames = [
@@ -178,6 +190,8 @@ def _text(api, text, stream):
     else:
         model = {"role": "model", "parts": [{"text": text}]}
         reply = {"candidates": [{"content": model, "finishReason": "STOP"}]}
+        if usage:
+            reply.update(responseId=response_id, usageMetadata=usage)
         if not stream:
             return reply
         frames = [reply]

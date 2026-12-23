@@ -9,7 +9,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import contract, extended, reasoning
+from . import contract, extended, hosting, reasoning
 from .catalog import uses_tools
 from .common import label
 from .core import active_targets
@@ -54,9 +54,30 @@ def stamp(tag, gateway):
 
 
 def _date(value):
+    _check(isinstance(value, str))
+    if value.endswith("Z"):  # Python 3.10 needs an explicit UTC offset.
+        value = value[:-1] + "+00:00"
     dt = datetime.fromisoformat(value)
     _check(dt.tzinfo is not None and dt <= datetime.now(timezone.utc), "Проверьте время в отчёте.")
     return dt
+
+
+def _hosting(reports, side):
+    """Combine checked API and Dubias signals on one side only. Older reports have no hints."""
+    signals = set()
+    for report in reports:
+        if "hosting" not in report:
+            continue
+        observations = report["hosting"]
+        _check(isinstance(observations, dict) and set(observations) == set(active_targets(report["plan"])))
+        item = observations[side]
+        _check(isinstance(item, dict) and set(item) == {"api", "fingerprint"})
+        tag = report["run"].get("route_tag", side) if side == "candidate" else side
+        api_ok = sum(r["http"].count(200) for r in report["rows"] if r["target"] == side)
+        fp_ok = sum(r["statuses"].count(200) for r in report.get("scores", []) if r["tag"] == tag)
+        signals.update(hosting.checked_signals(item["api"], api_ok))
+        signals.update(hosting.checked_signals(item["fingerprint"], fp_ok))
+    return hosting.summarize(signals)
 
 
 def _observation(report, target):
@@ -99,6 +120,14 @@ def _observation(report, target):
     if target == "candidate" and "route_tag" in run:
         _check(valid_tag(run["route_tag"]) and re.fullmatch(r"[a-f0-9]{64}", run["route_hash"]))
         meta.update(route_tag=run["route_tag"], route_hash=run["route_hash"])
+        if "auth_mode" in run:
+            auth = run["auth_mode"]
+            _check(auth == "bearer" or (auth == "native" and api in ("messages", "gemini")))
+            _check(plan.get("fingerprint", {}).get("auth_mode", auth) == auth)
+            meta["auth_mode"] = auth
+        if "platform" in run:
+            _check(run["platform"] in hosting.PLATFORMS)
+            meta["platform"] = run["platform"]
     info = plan.get("by_target", {}).get(target, {})
     if "catalog" in plan:
         _check(info["model"] == model and info["api"] == api)
@@ -153,15 +182,23 @@ def _observation(report, target):
     return meta, {"id": run["id"], "at": _date(run["at"]).isoformat()}, checks
 
 
-def build(reports, *, gateway_control=False):
+def build(reports, *, gateway_control=False, control_platform=None):
     """All runs must be independent and use the same model, API, cases and settings."""
     _check(len(reports) >= MIN_RUNS, "Для эталона нужны минимум три отдельных прогона.")
+    _check(control_platform is None or (gateway_control and control_platform in hosting.PLATFORMS))
     runs, scenarios = [], {}
     source = None
     for report in reports:
         meta, run, checks = _observation(report, "candidate" if gateway_control else "reference")
         if gateway_control:
             _check("route_tag" in meta, "Для контроля через шлюз нужна метка --route-tag при запуске live.")
+            _check("same_endpoint" not in report["run"], "Адрес шлюза совпадает с прямым API.")
+            if control_platform:
+                _check(meta.setdefault("platform", control_platform) == control_platform)
+        elif "candidate" not in report["plan"]["targets"]:
+            _check(
+                "platform" not in report["run"] and "auth_mode" not in report["plan"].get("fingerprint", {})
+            )
         if source is None:
             source = meta
             scenarios = {k: {"settings": v["settings"], "counts": {}} for k, v in checks.items()}
@@ -176,6 +213,11 @@ def build(reports, *, gateway_control=False):
             )
             counts = entry["counts"]
             counts[row["status"]] = counts.get(row["status"], 0) + 1
+    hint = _hosting(reports, "candidate" if gateway_control else "reference")
+    _check(
+        hint == "unknown" or (gateway_control and hint == f"{source.get('platform')}_possible"),
+        "Проверьте признаки площадки в контроле. Для шлюза с такими признаками нужна согласованная метка --platform.",
+    )
     for entry in scenarios.values():
         entry["confirmed"] = entry["counts"].get("PASS", 0) == len(runs)
     return {"format": FORMAT, "contract": CONTRACT, **source, "runs": runs, "scenarios": scenarios}
@@ -207,9 +249,15 @@ def assess(baseline, report, *, max_age_days=30, routes_verified=False):
     _check(run["id"] not in ids, "Прогон уже использован для эталона.")
     dates = [_date(x["at"]) for x in runs] + [_date(run["at"])]
     stale = datetime.now(timezone.utc) - min(dates) > timedelta(days=max_age_days)
+    return _compare(baseline, checks, stale)
+
+
+def _compare(reference_data, checks, stale):
+    """Match one checked observation against one reference using identical settings."""
     rows = []
     known = {s.name for s in extended.profile("extended")}
-    reference = baseline["scenarios"]
+    reference = reference_data["scenarios"]
+    runs = reference_data["runs"]
     _check(reference and reference.keys() <= known)
     for name in sorted(reference.keys() | checks.keys()):
         entry, observed = reference.get(name), checks.get(name)
@@ -233,9 +281,9 @@ def assess(baseline, report, *, max_age_days=30, routes_verified=False):
             verdict = "MATCH" if status == "PASS" else "DIFF"
         rows.append({"scenario": name, "status": status, "verdict": verdict})
     return {
-        "source": source,
-        "model": meta["model"],
-        "api": meta["api"],
+        "source": reference_data["source"],
+        "model": reference_data["model"],
+        "api": reference_data["api"],
         "rows": rows,
         "counts": dict(Counter(r["verdict"] for r in rows)),
     }

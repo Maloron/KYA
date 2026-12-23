@@ -2,8 +2,9 @@
 
 import hashlib
 import sqlite3
+import time
 
-from . import economy_report, monitor_stats
+from . import economy_report, monitor_stats, quality, window
 from .monitor_config import check, usd
 
 _SCHEMA = (
@@ -45,7 +46,8 @@ class Ledger:
     def __init__(self, db):
         self.db = db
 
-    def initialize(self, schedule, mode):
+    def initialize(self, schedule, mode, *, now=None):
+        now = int(time.time()) if now is None else now
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -53,16 +55,21 @@ class Ledger:
                     db.execute(sql)
                 db.execute("INSERT INTO kya_monitor VALUES (?, 1)", (mode,))
             economy_report.install(db, mode)
+            if any(p.case.name in quality.CASES for p in schedule.probes):
+                quality.install(db)
             for p in schedule.probes:
                 # Bind the key slot to a single origin across runs, without storing secrets or URLs.
                 env = hashlib.sha256(p.endpoint.env.encode()).hexdigest()
                 origin = hashlib.sha256(f"{p.endpoint.host}:{p.endpoint.port or 443}".encode()).hexdigest()
                 db.execute("INSERT OR IGNORE INTO bindings VALUES (?,?)", (env, origin))
                 check(db.execute("SELECT origin FROM bindings WHERE env=?", (env,)).fetchone()[0] == origin)
+                # Align only the first slot. Restarts keep pending work and the original phase.
+                offset = p.utc_offset_sec
+                due = None if offset is None else now + (offset - now) % p.interval
                 db.execute(
-                    "INSERT OR IGNORE INTO targets(target,signature,model,api,scenario,interval) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (p.name, p.signature, p.target.model, p.target.api, p.case.name, p.interval),
+                    "INSERT OR IGNORE INTO targets(target,signature,model,api,scenario,interval,due) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (p.name, p.signature, p.target.model, p.target.api, p.case.name, p.interval, due),
                 )
                 check(self._target(p.name)["signature"] == p.signature)
                 if p.audit:
@@ -145,6 +152,9 @@ class Ledger:
         ).fetchall()
         return rows[::-1]
 
+    def reference(self, name, anchor, pair):
+        return self._recent(name, anchor or pair[0]["id"], monitor_stats.HISTORY - 2, baseline=True)
+
     def finish(self, p, sid, result, *, ended, notify=False):
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
@@ -168,9 +178,13 @@ class Ledger:
             previous = target["state"]
             anchor = target["incident_start"]
             history = self._recent(p.name, sid + 1, 2)
-            audit = economy_report.record(db, target, sid, history, result.get("economics"))
-            cutoff = anchor or history[0]["id"]
-            history = self._recent(p.name, cutoff, monitor_stats.HISTORY - 2, baseline=True) + history
+            if p.case.name in quality.CASES:
+                audit = quality.record(db, target, sid, history, result.get("quality"))
+                if "quality" in result:
+                    result["quality"]["state"] = audit
+            else:
+                audit = economy_report.record(db, target, sid, history, result.get("economics"))
+            history = self.reference(p.name, anchor, history) + history
             state = monitor_stats.detect(
                 history,
                 previous=previous,
@@ -236,7 +250,7 @@ class Ledger:
         with self.db as db:
             db.execute("UPDATE events SET delivery=? WHERE id=?", (event["delivery"], event["id"]))
 
-    def report(self, now, since, name=None, *, tail=0):
+    def report(self, now, since, name=None, *, tail=0, compare=False):
         with self.db as db:
             db.execute("BEGIN")
             mode, version = db.execute("SELECT * FROM kya_monitor").fetchone()
@@ -253,13 +267,15 @@ class Ledger:
                 "daily_budget_usd": usd(daily["budget"]) if daily else None,
                 "targets": [],
             }
+            if compare:
+                start = since - (now - since + 1)
+                data["previous_window"] = {"since": start, "at": since - 1}
             for t in db.execute("SELECT * FROM targets ORDER BY target"):
                 if name is None or name == t["target"]:
                     info = self._summary(t, since, now, tail)
-                    if version == 2 and t["audited"]:
-                        costs = economy_report.summary(db, t, since, now, tail)
-                        if costs:
-                            info["economics"] = costs
+                    if compare:
+                        previous = self._summary(t, start, since - 1, 0)
+                        info["comparison"] = window.compare(previous, info)
                     data["targets"].append(info)
             check(name is None or data["targets"])
             data["events"] = [
@@ -273,6 +289,10 @@ class Ledger:
 
     def _summary(self, t, since, now, tail):
         info = {k: t[k] for k in ("target", "model", "api", "scenario", "state", "blocked", "due")}
+        if dict(t).get("audited"):
+            info["economics"] = economy_report.summary(self.db, t, since, now, tail)
+        if t["scenario"] in quality.CASES:
+            info["quality"] = quality.summary(self.db, t, since, now, tail)
         rows = self.db.execute(
             "SELECT * FROM samples WHERE target=? AND at BETWEEN ? AND ? ORDER BY id",
             (t["target"], since, now),
@@ -281,9 +301,18 @@ class Ledger:
         if t["scenario"] == "reject_limit.json":
             stats.update(availability_n=0, availability_pct=None)
         extra = sum(min(r["skipped"] - 1, (r["at"] - since) // t["interval"]) for r in rows if r["skipped"])
+        # A compact gap is stamped at its LAST missed slot. It may straddle the right boundary.
+        following = self.db.execute(
+            "SELECT at,skipped FROM samples WHERE target=? AND at>? ORDER BY at,id LIMIT 1",
+            (t["target"], now),
+        ).fetchone()
+        if following and following["skipped"]:
+            slots = min(following["skipped"], (following["at"] - since) // t["interval"] + 1)
+            after = (following["at"] - now - 1) // t["interval"] + 1
+            extra += max(0, slots - after)
         if extra:
             stats["samples"] += extra
-            stats["outcomes"]["missed"] += extra
+            stats["outcomes"]["missed"] = stats["outcomes"].get("missed", 0) + extra
         fields = (
             "at",
             "outcome",

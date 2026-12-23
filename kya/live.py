@@ -9,11 +9,11 @@ import sys
 import warnings
 from collections import Counter
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import baseline, core, extended
+from . import baseline, core, extended, hosting
 from .catalog import load_catalog
 from .common import label
 from .matrix_report import chat_note
@@ -52,6 +52,9 @@ def register(sub):
         help="Проверить поддержку Chat сверх нативного API по матрице",
     )
     p.add_argument("--route-tag", help="Нейтральная метка закреплённого маршрута, например control-a")
+    p.add_argument(
+        "--platform", choices=hosting.PLATFORMS, help="Ожидаемая площадка маршрута. Не меняет запрос."
+    )
     p.add_argument("--stream-profile", choices=("strict", "litellm"), default="strict")
     p.add_argument("--compare", action="store_true", help="Сравнить официальный API и шлюз")
     p.add_argument("--dubias-root", help="Доверенный локальный каталог Dubias с SDK и банком")
@@ -86,6 +89,7 @@ class Endpoint:
     env: str
     model: str
     bearer: bool
+    observations: dict[str, hosting.Observations] | None = field(default=None, compare=False, repr=False)
 
 
 def _endpoint(args, gateway):
@@ -168,6 +172,9 @@ def _post(req, endpoint, key, cap, *, timing=None, timeout=90):
             data = response.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ValueError("response too large")
+        if response.status == 200 and endpoint.observations is not None:
+            group = "fingerprint" if req.scenario == "fingerprint.json" else "api"
+            endpoint.observations[group].observe(getattr(response, "headers", ()), data)
         return core.Reply(response.status, mime, data)
     finally:
         if timing is not None:
@@ -194,6 +201,8 @@ class _Session:
 
 
 def _prepare(args):
+    if getattr(args, "platform", None) and not args.route_tag:
+        raise SettingsError("Для --platform укажите закреплённый маршрут через --route-tag и --base-url.")
     if args.route_tag is not None and (not args.base_url or not baseline.valid_tag(args.route_tag)):
         raise SettingsError("Для --route-tag нужны --base-url и короткая нейтральная метка маршрута.")
     if args.base_url == "" or args.gateway_model == "":
@@ -246,7 +255,9 @@ def _sessions(args, endpoints, budget):
     if not budget["max_calls"]:
         raise SettingsError("Нет применимых сценариев. Проверьте план без --send.")
     if budget["max_calls"] > args.max_calls:
-        raise SettingsError(f"План требует до {budget['max_calls']} вызовов. Проверьте --max-calls.")
+        raise SettingsError(
+            f"Максимальное число вызовов по плану — {budget['max_calls']}. Проверьте --max-calls."
+        )
     sessions = {}
     active = core.active_targets(budget)
     for name, ep in endpoints.items():
@@ -255,7 +266,8 @@ def _sessions(args, endpoints, budget):
         key = _key(ep.env, ep.host)
         if name == "candidate" and "reference" in sessions and sessions["reference"].key == key:
             raise SettingsError("Используйте разные ключи для шлюза и эталона.")
-        sessions[name] = _Session(ep, key, args.max_tokens)
+        observations = {kind: hosting.Observations() for kind in ("api", "fingerprint")}
+        sessions[name] = _Session(replace(ep, observations=observations), key, args.max_tokens)
     return sessions
 
 
@@ -303,7 +315,7 @@ def _markdown(data):
     lines = [
         "# KYA · " + ("Результаты запросов" if data["sent"] else "План без отправки"),
         "",
-        f"Модель `{data['model']}` · {data['api']} · до {data['plan']['max_calls']} запросов.",
+        f"Модель `{data['model']}` · {data['api']} · максимум запросов — {data['plan']['max_calls']}.",
         "",
     ]
     if not data["sent"]:
@@ -314,6 +326,20 @@ def _markdown(data):
             f"Вызовов адаптера · {data['calls']}. " + " · ".join(f"{k} {v}" for k, v in counts.items()),
             "",
         ]
+    if platform := data.get("run", {}).get("platform"):
+        lines += [f"Ожидаемая площадка по настройкам оператора · {platform}.", ""]
+    for side, groups in data.get("hosting", {}).items():
+        for kind, info in groups.items():
+            if info["http_200"]:
+                lines += [
+                    (
+                        f"Среда · {side} · {kind} · {hosting.LABELS[info['hint']]} "
+                        f"· HTTP 200 в {info['http_200']} вызовах."
+                    ),
+                    "",
+                ]
+    if "hosting" in data:
+        lines += ["Признаки среды не подтверждают маршрут и версию модели.", ""]
     if "fingerprint" in data["plan"]:
         from .fingerprint_flow import describe
 
@@ -373,6 +399,9 @@ def main(args):
             active = core.active_targets(budget)
             fingerprint_targets = [t for t in targets if t.name in active]
             detector = fingerprint_flow.prepare(args, fingerprint_targets, budget)
+            if "candidate" in active:
+                # This setting matters for repeatability but does not prove a distinct route.
+                budget["fingerprint"]["auth_mode"] = "bearer" if endpoints["candidate"].bearer else "native"
             if args.fingerprint_only and args.send and not budget["fingerprint"]["available"]:
                 raise SettingsError("В банке Dubias нет эталона этой модели. Запросов не было.")
         data = {"sent": args.send, "api": args.api, "model": args.model, "plan": budget}
@@ -381,6 +410,10 @@ def main(args):
             raise SettingsError("Файл уже есть. Укажите новый путь.")
         if args.send:
             data["run"] = baseline.stamp(args.route_tag, endpoints.get("candidate"))
+            if args.route_tag:
+                data["run"]["auth_mode"] = "bearer" if endpoints["candidate"].bearer else "native"
+            if args.platform:
+                data["run"]["platform"] = args.platform
             if (
                 args.base_url
                 and endpoints["candidate"].host.rstrip(".") == urlsplit(DEFAULTS[args.api][0]).hostname
@@ -415,6 +448,10 @@ def main(args):
                     data.update(calls=0, rows=[], reference=None)
                 if prompts:
                     fingerprint_flow.run(data, detector, prompts, fingerprint_targets, sessions)
+                data["hosting"] = {
+                    name: {kind: obs.report() for kind, obs in session.endpoint.observations.items()}
+                    for name, session in sessions.items()
+                }
             text = json.dumps(data, ensure_ascii=False, indent=2) if args.json else _markdown(data)
             try:
                 print(text, file=dest)

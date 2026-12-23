@@ -1,0 +1,29 @@
+{
+  "format": "kya.cadence/1",
+  "targets": [
+    {
+      "id": "sample-chat",
+      "provider": "vendor-a",
+      "model": "sample-model",
+      "api": "chat",
+      "cases": ["text.json", "text.sse", "tool.json", "tool.sse"],
+      "daily_case": "text.sse",
+      "weekday": 0,
+      "daily_usd": "0.00015",
+      "api_usd": "0.005",
+      "quality_usd": "0.004",
+      "dubias_usd": "0.03"
+    },
+    {
+      "id": "sample-messages",
+      "provider": "vendor-b",
+      "model": "other-model",
+      "api": "messages",
+      "cases": ["text.json", "text.sse", "tool.json", "tool.sse"],
+      "daily_usd": "0.00030",
+      "api_usd": "0.012",
+      "quality_usd": "0.010",
+      "dubias_usd": null
+    }
+  ]
+}

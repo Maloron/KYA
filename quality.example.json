@@ -1,0 +1,17 @@
+{
+  "daily_budget_usd": "1",
+  "daily_calls": 100,
+  "targets": [
+    {
+      "id": "sample-quality",
+      "api": "chat",
+      "model": "sample-chat-model",
+      "base_url": "https://provider.example/v1",
+      "key_env": "KYA_MONITOR_KEY_SAMPLE",
+      "case": "quality.sse",
+      "interval_sec": 7200,
+      "max_tokens": 512,
+      "reserve_usd_per_call": "0.01"
+    }
+  ]
+}
