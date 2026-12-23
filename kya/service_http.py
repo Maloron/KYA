@@ -48,7 +48,9 @@ def _query(raw, allowed):
         return {}
     if len(raw) > 2048 or not raw.isascii() or re.search(r"%(?![0-9a-fA-F]{2})", raw):
         raise ValueError
-    pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=6)
+    pairs = parse_qsl(
+        raw, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=len(allowed)
+    )
     params = dict(pairs)
     if len(params) != len(pairs) or not params.keys() <= allowed or "" in params.values():
         raise ValueError
@@ -91,7 +93,7 @@ def _dispatch(service, environ, method):
     if method == "GET" and environ.get("CONTENT_LENGTH", "") not in ("", "0"):
         raise ValueError
     if path == "/v1/jobs":
-        params = _query(query, {"limit", "before", "provider", "target", "kind", "status"})
+        params = _query(query, {"limit", "before", "provider", "target", "kind", "status", "verdict"})
         for key, value in params.items():
             params[key] = _integer(value, 1) if key in ("limit", "before") else label(value)
         return service.history(**params)

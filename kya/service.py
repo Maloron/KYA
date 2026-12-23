@@ -4,7 +4,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import baseline, billing, service_checks, service_history, service_plan
+from . import baseline, billing, service_checks, service_history, service_plan, service_trust, trust
 from . import service_store as store
 from .common import label, parse_json
 from .monitor_config import integer
@@ -27,7 +27,10 @@ def _route(row):
 class Service:
     """One local installation. Never accept a database path, clock or adapter from an HTTP client."""
 
-    def __init__(self, path, *, adapters=None, clock=time.time, timeout_sec=3600):
+    def __init__(self, path, *, adapters=None, references=None, clock=time.time, timeout_sec=3600):
+        if references is not None and not isinstance(references, service_trust.ReferenceBank):
+            raise ValueError("invalid reference bank")
+        self._references = references
         self.path = Path(path).resolve()
         self._clock = clock
         self.timeout = integer(timeout_sec, 1, 86400)
@@ -186,6 +189,12 @@ class Service:
                 reason = "window_closed"
             elif self.mode == "adapter" and _route(job) not in self._adapters:
                 reason = "unbound_target"
+            elif (
+                self._references is not None
+                and job["kind"] != "daily"
+                and not service_trust.allowed(self._adapters.get(_route(job)), parse_json(job["event"]))
+            ):
+                reason = "invalid_plan"
             else:
                 reason = store.reserve(db, parse_json(meta["settings"]), job, now)
             if reason:
@@ -201,8 +210,8 @@ class Service:
                 )
             return store.lookup(db, job["id"])
 
-    def _finish(self, job, result):
-        with self._db(write=True) as (db, _):
+    def _finish(self, job, result, capture=None):
+        with self._db(write=True) as (db, meta):
             current = store.lookup(db, job["id"])
             if current["status"] != "RUNNING":
                 return current
@@ -213,7 +222,26 @@ class Service:
                     (now, job["id"]),
                 )
             else:
-                trend = service_history.trend(db, job, result)
+                schedule = None
+                if capture and job["revision"] == meta["revision"]:
+                    targets = parse_json(meta["settings"])["targets"]
+                    schedule = service_plan._cadence([t for t in targets if t["id"] == job["target"]])
+                trend = service_history.trend(
+                    db,
+                    job,
+                    result,
+                    binding=capture.binding() if capture else None,
+                    eligible=not capture
+                    or (
+                        schedule is not None
+                        and not capture.conflict()
+                        and result.get("reason") not in ("dispatch_cancelled", "invalid_plan")
+                    ),
+                )
+                if trend:
+                    result["trust"] = service_trust.conclude(
+                        self._references, capture, result, trend, schedule
+                    )
                 db.execute(
                     """UPDATE service_jobs SET status=?,reason=?,finished=?,calls=?,result=?,trend=?
                               WHERE id=?""",
@@ -239,11 +267,17 @@ class Service:
                 if job is None:
                     break
                 if job["status"] == "RUNNING":
-                    adapter = (
-                        _Guard(self, job, self._adapters[_route(job)]) if self.mode == "adapter" else None
+                    adapter = self._adapters.get(_route(job))
+                    capture = None
+                    if job["kind"] != "daily":
+                        capture = service_trust.prepare(adapter, self._references)
+                    guard = (
+                        _Guard(self, job, capture.adapter if capture else adapter)
+                        if adapter is not None
+                        else None
                     )
-                    result = service_checks.execute(parse_json(job["event"]), adapter)
-                    job = self._finish(job, result)
+                    result = service_checks.execute(parse_json(job["event"]), guard, capture=capture)
+                    job = self._finish(job, result, capture)
                 report["jobs"].append(store.public(job))
         return report
 
@@ -261,7 +295,9 @@ class Service:
         with self._db() as (db, _):
             return {"mode": self.mode, "job": store.public(store.lookup(db, job_id), detail=True)}
 
-    def history(self, *, limit=50, before=None, provider=None, target=None, kind=None, status=None):
+    def history(
+        self, *, limit=50, before=None, provider=None, target=None, kind=None, status=None, verdict=None
+    ):
         integer(limit, 1, 200)
         where, params = [], []
         if before is not None:
@@ -276,6 +312,11 @@ class Service:
                 where.append(key + "=?")
                 params.append(label(value))
         query = "SELECT * FROM service_jobs"
+        if verdict is not None:
+            if verdict not in trust._ACTIONS and verdict != "NOT_EVALUATED":
+                raise ValueError("invalid verdict")
+            where.append("json_extract(result, '$.trust.status')=?")
+            params.append(verdict)
         if where:
             query += " WHERE " + " AND ".join(where)
         with self._db() as (db, _):

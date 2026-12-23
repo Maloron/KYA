@@ -189,7 +189,10 @@ def public(row, *, detail=False):
     item["estimated_usd"] = row["usd"]
     item["reserved_usd"] = row["usd"] if row["started"] is not None else "0"
     item["quality"] = parse_json(row["trend"]) if row["trend"] else None
+    if item["quality"]:
+        item["quality"].pop("_binding", None)
     result = parse_json(row["result"]) if row["result"] else None
+    item["verdict"] = result.get("trust", {}).get("status") if result else None
     item["elapsed_ms"] = result["elapsed_ms"] if result else None
     item["checks"] = {s["kind"]: s["status"] for s in result["steps"]} if result else {}
     if detail:

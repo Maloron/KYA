@@ -12,10 +12,10 @@ def _score(result):
     return score
 
 
-def trend(db, job, result):
+def trend(db, job, result, *, binding=None, eligible=True):
     if job["kind"] == "daily":
         return None
-    score = _score(result)
+    score = _score(result) if eligible else quality.score({})
     # Bind the frozen set to one route, model, provider, API and version of the challenge set.
     query = """SELECT id,started,scheduled,revision,status,result,trend FROM service_jobs
                WHERE target=? AND provider=? AND model=? AND api=? AND kind!='daily' AND id!=?"""
@@ -24,7 +24,7 @@ def trend(db, job, result):
         query + " AND trend IS NOT NULL ORDER BY started DESC,scheduled DESC,id DESC LIMIT 1", params
     ).fetchone()
     last = parse_json(history["trend"]) if history else {}
-    if last.get("version") != quality.VERSION:
+    if last.get("version") != quality.VERSION or last.get("_binding") != binding:
         last = {}
     ids = list(last.get("reference_jobs", []))
     calibrating = len(last.get("stable", [])) < quality.MIN_STABLE
@@ -44,6 +44,7 @@ def trend(db, job, result):
     ref = {"samples": ids, "stable": stable, "ready": len(stable) >= quality.MIN_STABLE}
     current = quality._compare(ref, score)
     state = last.get("state", "clear")
+    confirmation = None
     if not calibrating:
         previous = []
         cursor = job["scheduled"]
@@ -64,11 +65,16 @@ def trend(db, job, result):
                 break
             cursor = row["scheduled"]
             past = parse_json(row["trend"])
-            if past["reference_jobs"] != ids or row["id"] in ids:
+            if (
+                past.get("_binding") != binding
+                or past["reference_jobs"] != ids
+                or row["id"] in ids
+                or past["signal"] == "incomplete"
+            ):
                 break
             previous.append(quality._compare(ref, _score(parse_json(row["result"]))))
         if previous:
-            state, _ = quality._transition(
+            state, confirmation = quality._transition(
                 state, previous[0], current, previous[1] if len(previous) > 1 else None
             )
     signal = current["signal"]
@@ -79,6 +85,8 @@ def trend(db, job, result):
     if state == "quality_drop":
         status = "DROP"
     return {
+        "_binding": binding,
+        "confirmation": confirmation,
         "version": quality.VERSION,
         "status": status,
         "state": state,

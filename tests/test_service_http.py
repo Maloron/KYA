@@ -49,6 +49,18 @@ def _request(service, route, method="GET", data=b"", *, authorize=lambda env, sc
         ("jobs", call.history()),
         ("jobs/23", call.detail(23)),
         (
+            "jobs?limit=1&before=11&provider=one&target=vendor-a&kind=weekly&status=PASS&verdict=CONSISTENT",
+            call.history(
+                limit=1,
+                before=11,
+                provider="one",
+                target="vendor-a",
+                kind="weekly",
+                status="PASS",
+                verdict="CONSISTENT",
+            ),
+        ),
+        (
             "jobs?limit=5&before=11&provider=one&target=vendor-a&kind=daily&status=PASS",
             call.history(
                 limit=5, before=11, provider="one", target="vendor-a", kind="daily", status="PASS"

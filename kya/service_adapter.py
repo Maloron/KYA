@@ -3,8 +3,10 @@
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
-from . import core, fingerprint_api, live
+from . import baseline, core, fingerprint_api, hosting, live
+from .catalog import Catalog
 from .monitor_config import integer
 from .service_checks import DispatchCancelled
 from .timing import Timing
@@ -29,6 +31,11 @@ class ProviderAdapter:
         base_url=None,
         provider_model=None,
         auth="native",
+        platform=None,
+        verified_controls=(),
+        comparison_profile="strict",
+        comparison_catalog=None,
+        comparison_gateway_chat=False,
         detector=None,
         timeout_sec=90,
     ):
@@ -36,12 +43,30 @@ class ProviderAdapter:
             raise ValueError("invalid binding")
         if base_url is None and (provider_model is not None or auth != "native"):
             raise ValueError("a custom endpoint is required")
+        if platform is not None and platform not in hosting.PLATFORMS:
+            raise ValueError("unknown platform")
+        self.platform = platform
+        if not isinstance(verified_controls, (list, tuple, set, frozenset)) or not all(
+            baseline.valid_tag(tag) and tag not in ("reference", target) for tag in verified_controls
+        ):
+            raise ValueError("invalid verified controls")
+        self.verified_controls = frozenset(verified_controls)
         self.target = core.Target(target, api, model)
+        if comparison_catalog is not None and not isinstance(comparison_catalog, Catalog):
+            raise ValueError("invalid catalog")
+        self.comparison_catalog = comparison_catalog
+        self.comparison_target = core.Target(target, api, model, stream_profile=comparison_profile)
         wire_model = model.removeprefix("google/") if api == "gemini" else model
         options = SimpleNamespace(
             api=api, model=wire_model, base_url=base_url, gateway_model=provider_model, gateway_auth=auth
         )
         self._endpoint = live._endpoint(options, base_url is not None)
+        self.direct = self._endpoint.host.rstrip(".") == urlsplit(live.DEFAULTS[api][0]).hostname
+        if type(comparison_gateway_chat) is not bool or (
+            comparison_gateway_chat and (comparison_catalog is None or api != "chat" or self.direct)
+        ):
+            raise ValueError("gateway Chat requires a catalog and a separate Chat endpoint")
+        self.gateway_chat = comparison_gateway_chat
         self._resolve = key_source
         self.timeout = integer(timeout_sec, 1, 300)
         self.detector = detector
@@ -58,7 +83,12 @@ class ProviderAdapter:
         return key
 
     def send(self, request, *, max_tokens, before_dispatch=None):
-        clock = Timing(include_usage=request.scenario == "text.sse" and request.target.api == "chat")
+        # A bank comparison must send the same stream options as live._Session.
+        clock = Timing(
+            include_usage=self._endpoint.observations is None
+            and request.scenario == "text.sse"
+            and request.target.api == "chat"
+        )
         key = self._key(request.target)
         if before_dispatch is not None:
             before_dispatch()

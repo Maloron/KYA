@@ -147,8 +147,24 @@ def assess(
     max_age_days=30,
 ):
     """Compare one recent batch. Three fingerprint runs may be separate from a single API run."""
-    _check(bool(reports) and all(d["plan"]["scenarios"] for d in reports), "Нужны проверки API.")
     _check((config is None) == (db is None), "Для качества задайте настройки и журнал вместе.")
+    return _assess(
+        data,
+        reports,
+        fp_bank=fp_bank,
+        fp_reports=fp_reports,
+        routes_verified=routes_verified,
+        max_age_days=max_age_days,
+        schedule=schedule,
+        read_quality=lambda first, mode, now: _quality(first, mode, config, db, directory, now),
+    )
+
+
+def _assess(
+    data, reports, *, fp_bank, fp_reports, routes_verified, max_age_days, read_quality, schedule=None
+):
+    """CLI and scheduled jobs share the same validation, comparisons and decision rules."""
+    _check(bool(reports) and all(d["plan"]["scenarios"] for d in reports), "Нужны проверки API.")
     opts = {"routes_verified": routes_verified, "max_age_days": max_age_days}
     api = bank.compare(data, reports, **opts)
     docs = list(reports)
@@ -182,7 +198,7 @@ def assess(
     mode = _binding(docs, [data, fp_data])
     first = docs[0]
     now = int(time.time())
-    q = _quality(first, mode, config, db, directory, now)
+    q = read_quality(first, mode, now)
     if schedule is not None:
         target = next((t for t in cadence.parse(schedule) if t["id"] == first["run"]["route_tag"]), None)
         _check(
@@ -298,6 +314,7 @@ def assess(
             "runs": len(fp_reports),
             "alternatives": signal.get("alternatives", {}),
             "controls": {p: r["fingerprint"] for p, r in b.items()},
+            "control_status": {p: r["status"] for p, r in b.items()},
         },
         "controls": {p: r["status"] for p, r in a.items()},
     }

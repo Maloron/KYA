@@ -129,7 +129,7 @@ def _json_stop(request, reply):
         return None
 
 
-def _api(target, plan, adapter, meter, out):
+def _api(target, plan, adapter, meter, out, cases):
     grading = plan["kind"] == "quality"
     marks = {}
     rows = out["rows"] = []
@@ -155,7 +155,7 @@ def _api(target, plan, adapter, meter, out):
         if blocked:
             rows.append({"scenario": name, "status": "SKIPPED", "calls": 0})
             continue
-        case = quality.scenario(name, marks) if grading else cadence_run._CASES[name]
+        case = quality.scenario(name, marks) if grading else cases[name]
         before = len(meter.times)
         result = core.run_suite(
             [target], {target.name: send}, scenarios=[case], max_calls=plan["calls"] - before
@@ -165,6 +165,8 @@ def _api(target, plan, adapter, meter, out):
             "dispatch_cancelled" if meter.cancelled else blocked or _stop_reason(row["http"], row["reason"])
         )
         item = {key: row[key] for key in ("scenario", "status", "reason", "http")}
+        if "stream_profile" in row:
+            item["stream_profile"] = row["stream_profile"]
         item["calls"] = len(meter.times) - before
         if blocked:
             item.update(status="INCOMPLETE", reason=blocked)
@@ -201,7 +203,7 @@ class _Synthetic:
         }
 
 
-def _fingerprint(target, plan, adapter, meter, out):
+def _fingerprint(target, plan, adapter, meter, out, capture):
     synthetic = adapter is None
     detector = _Synthetic() if synthetic else adapter.detector
     # Detector.challenges stores the expected counts until analyze. Keep them private to this job.
@@ -224,6 +226,8 @@ def _fingerprint(target, plan, adapter, meter, out):
         return status, text
 
     for _ in range(plan["runs"]):
+        if capture:
+            capture.start_series(detector, cap)
         raw = fingerprint_flow.series(
             detector, detector.challenges(), model=target.model, tag=target.name, ask=exchange
         )
@@ -240,6 +244,8 @@ def _fingerprint(target, plan, adapter, meter, out):
             if detector.bank_model(leader) != leader:
                 raise ValueError
             item.update(leader=leader, rank=row["rank"])
+            if capture:
+                capture.record_series(raw)
         out["series"].append(item)
         out["scored"] += 1
     if out["scored"] == plan["runs"]:
@@ -259,7 +265,7 @@ def _fingerprint(target, plan, adapter, meter, out):
             )
 
 
-def execute(event, adapter=None):
+def execute(event, adapter=None, *, capture=None):
     """Run one cadence_run.tasks() entry. PASS concerns execution, never authenticity.
 
     A trusted host supplies send(request, *, max_tokens) -> core.Reply, with optional
@@ -273,6 +279,9 @@ def execute(event, adapter=None):
     result = {"mode": mode, "calls": 0, "steps": [], "status": "INCOMPLETE"}
     try:
         target = _validate(event)
+        cases = cadence_run._CASES
+        if capture:
+            target, cases = capture.select(target, event["steps"][0])
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         return dict(result, reason="invalid_plan", elapsed_ms=_elapsed(start))
     blocked = None
@@ -286,9 +295,11 @@ def execute(event, adapter=None):
             if not plan["calls"]:
                 out["status"] = "NO_COVERAGE"
             elif not blocked and plan["kind"] == "dubias":
-                _fingerprint(target, plan, adapter, meter, out)
+                _fingerprint(target, plan, adapter, meter, out, capture)
             elif not blocked:
-                blocked = _api(target, plan, adapter, meter, out)
+                blocked = _api(target, plan, adapter, meter, out, cases)
+                if capture and plan["kind"] == "api":
+                    capture.record_api(plan, out)
         except DispatchCancelled:
             blocked = "dispatch_cancelled"
             out["status"] = "INCOMPLETE"
