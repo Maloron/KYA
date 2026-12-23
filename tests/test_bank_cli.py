@@ -26,8 +26,8 @@ def reports(tmp_path, monkeypatch, capsys):
     start = datetime.now(timezone.utc) - timedelta(days=2)
     ids = count()
 
-    def create(tag=None, n=3):
-        args = ["live", "--api", "chat", "--model", "gpt-4.1-mini", "--json", "--send"]
+    def create(tag=None, n=3, *, api="chat", model="gpt-4.1-mini"):
+        args = ["live", "--api", api, "--model", model, "--json", "--send"]
         if tag:
             args.extend(["--base-url", "https://gateway.example/v1", "--route-tag", tag])
         files = []
@@ -43,6 +43,17 @@ def reports(tmp_path, monkeypatch, capsys):
         return files
 
     return create
+
+
+def test_bedrock_messages_control(reports, tmp_path):
+    controls = reports("cloud", api="messages", model="model-a")
+    path = str(tmp_path / "bank.json")
+    cmd = ["bank", "build", "--report", *controls, "--platform", "bedrock", "--out", path]
+    assert main(cmd) == 2
+    assert main([*cmd, "--gateway-control", "--upstream-api", "messages"]) == 0
+    (entry,) = load(path)["entries"]
+    assert entry["source"] == "gateway" and entry["platform"] == "bedrock"
+    assert entry["api"] == entry["upstream_api"] == "messages"
 
 
 def test_build_extend_list_and_compare_all_platforms(reports, tmp_path, capsys):
@@ -112,7 +123,7 @@ def test_cli_rejects_bad_sources_and_hides_input(tmp_path, capsys):
     for raw in (b'{"x":"private-body","x":1}', b'["private-body"]', b'{"x":"private-body"}'):
         path.write_bytes(raw)
         assert main(cmd) == 2
-    for flags in (["--platform", "bedrock"], ["--baseline", "private-path"]):
+    for flags in (["--platform", "unknown"], ["--baseline", "private-path"]):
         with pytest.raises(SystemExit) as exc:
             main(["bank", "build", "--report", "private-path", *flags, "--out", "private-output"])
         assert exc.value.code == 2

@@ -223,8 +223,6 @@ class Capture:
             return _unknown("no_reference")
         if self.adapter.direct:
             return _unknown("direct_endpoint")
-        if self.adapter.platform == "bedrock":
-            return _unknown("unsupported_platform")
         if conflict := self.conflict():
             return _unknown(conflict)
         if result.get("reason") == "invalid_plan":

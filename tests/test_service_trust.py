@@ -224,6 +224,39 @@ def test_latched_drop_does_not_confirm_a_new_substitution(lab):
     assert svc.history(status="PASS", verdict="SUSPECTED_SUBSTITUTION")["jobs"][0]["id"] == 6
 
 
+def test_bedrock_requires_matching_controls_and_stable_quality(lab):
+    def with_bedrock(data, start, api_tests):
+        docs = group(
+            start,
+            tag="cloud",
+            api="messages",
+            platform="bedrock",
+            api_tests=api_tests,
+            top=None if api_tests else "model-a",
+        )
+        for doc in docs:
+            doc["run"]["auth_mode"] = "bearer"
+        return bank.build(reports=docs, gateway_control=True, upstream_api="messages", extend=data)
+
+    api, fp = controls("messages", split=True)
+    refs = ReferenceBank(with_bedrock(api, 11, True), fp_bank=with_bedrock(fp, 14, False))
+    svc = setup(lab, api="messages", platform="bedrock", auth="bearer", refs=refs)
+    lab.wrong = False
+    lab.detector.top = "model-a"
+    for expected in ["INCONCLUSIVE"] * 3 + ["CONSISTENT"]:
+        result = run(svc)["result"]["trust"]
+        assert result["status"] == expected
+        assert result["controls"] == {"bedrock": "MATCH"}
+        assert result["aligned"] == ["bedrock"]
+        lab.now += WEEK
+    lab.detector.top = "other"
+    lab.wrong = True
+    result = run(svc)["result"]["trust"]
+    assert result["status"] == "API_DIFF"
+    assert result["fingerprint"]["verdict"] == "AMBIGUOUS"
+    assert result["fingerprint"]["controls"] == {"bedrock": "AMBIGUOUS"}
+
+
 def test_onboarding_and_daily(lab):
     lab.now += HOUR
     svc = setup(lab)
@@ -241,7 +274,7 @@ def test_onboarding_and_daily(lab):
         "no_bank",
         "no_reference",
         "simulation",
-        "unsupported_platform",
+        "no_platform_control",
         "direct_endpoint",
         "incomplete_fingerprint",
         "incomplete_checks",
@@ -257,8 +290,9 @@ def test_missing_or_interrupted_evidence(lab, variant):
         opts.update(refs=ReferenceBank(controls("gemini")[0]))
     if variant == "simulation":
         opts.update(sim=True)
-    if variant == "unsupported_platform":
-        opts.update(platform="bedrock")
+    if variant == "no_platform_control":
+        opts.update(api="messages", platform="bedrock")
+        lab.detector.top = "model-a"
     if variant == "direct_endpoint":
         opts.update(base=None)
     if variant == "incomplete_fingerprint":

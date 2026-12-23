@@ -10,7 +10,7 @@ from .fingerprint import _ALIASES
 from .live import FIXED
 
 FORMAT = "kya.bank/1"
-PLATFORMS = tuple(p for p in hosting.PLATFORMS if p != "bedrock")
+PLATFORMS = hosting.PLATFORMS
 _CASES = {c.name: c for c in extended.profile("extended")}
 
 

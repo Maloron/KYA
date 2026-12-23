@@ -136,8 +136,45 @@ def test_import_gateway_with_explicit_confirmation_only():
         r["run"]["platform"] = "openai"
     with pytest.raises(ValueError):
         bank.build(reports=docs, gateway_control=True, platform="azure")
+
+
+def test_bedrock_requires_an_explicit_gateway_control():
+    docs = group(1, api="messages", tag="cloud")
+    docs[0]["hosting"] = {
+        "candidate": {
+            "api": {"http_200": 1, "signals": {"bedrock.message_id": 1}, "hint": "bedrock_possible"},
+            "fingerprint": {"http_200": 0, "signals": {}, "hint": "unknown"},
+        }
+    }
     with pytest.raises(ValueError):
-        bank.build(reports=group(6, platform="bedrock"), gateway_control=True)
+        bank.build(reports=docs, gateway_control=True)
+    with pytest.raises(ValueError):
+        bank.build(reports=docs, gateway_control=True, platform="anthropic")
+    with pytest.raises(ValueError):
+        bank.build(reports=group(4, api="messages", tag=None), platform="bedrock")
+    data = bank.build(reports=docs, gateway_control=True, platform="bedrock")
+    for doc in docs:
+        doc["run"]["platform"] = "bedrock"
+    assert bank.build(reports=docs, gateway_control=True) == data
+    assert bank.build(baselines=[baseline.build(docs, gateway_control=True)]) == data
+    assert data["entries"][0]["source"] == "gateway"
+    with pytest.raises(ValueError):
+        bank.build(reports=docs, gateway_control=True, platform="anthropic")
+
+
+def test_bedrock_fingerprint_is_bound_to_release_and_bank():
+    options = {"api": "messages", "platform": "bedrock", "api_tests": False, "top": "model-a"}
+    docs = group(1, tag="cloud", **options)
+    with pytest.raises(ValueError):
+        bank.build(reports=docs[:2], gateway_control=True)
+    data = bank.build(reports=docs, gateway_control=True)
+    probes = group(8, **options)
+    assert bank.compare(data, probes)["matches"] == ["bedrock"]
+    assert bank.compare(data, [report(20, api="messages", model="model-a-v2")])["status"] == "NO_REFERENCE"
+    for doc in probes:
+        doc["plan"]["fingerprint"]["bank_sha256"] = "f" * 64
+    result = bank.compare(data, probes)
+    assert not result["matches"] and result["results"][0]["fingerprint"] == "NOT_COMPARABLE"
 
 
 def test_update_replaces_only_requested_group():
@@ -207,7 +244,7 @@ def test_corrupt_bank_is_not_trusted(bad):
     if bad == "unknown":
         row["model"] = "https://invalid.example/path"
     if bad == "platform":
-        row["platform"] = "bedrock"
+        row["platform"] = "unknown"
     if bad == "repeat":
         data["entries"][1]["runs"] = row["runs"]
     if bad == "raw":

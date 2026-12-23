@@ -1,6 +1,6 @@
 [project]
 name = "kya"
-version = "0.7.0rc7"
+version = "0.7.0rc8"
 description = "KYA: KnowYourApi — API compatibility checks for JSON and SSE"
 requires-python = ">=3.10"
 dependencies = ["jsonschema>=4.23,<5"]
