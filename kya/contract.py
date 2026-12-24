@@ -1,5 +1,6 @@
 """A two-turn tool contract. Transport is supplied by the caller, never by configuration."""
 
+import re
 import secrets
 from copy import deepcopy
 
@@ -56,6 +57,12 @@ def single(items):
     return values[0]
 
 
+def auto_tools_only(model):
+    """These Claude releases reject both named and any tool choice in Messages."""
+    pattern = r"(?:anthropic/)?claude-(?:(?:opus|sonnet)-5[.-][56]|fable-5[.-][12])"
+    return re.fullmatch(pattern, model) is not None
+
+
 def start(api: str, model: str) -> dict:
     require(api in APIS, "unknown_protocol")
     model = label(model)
@@ -68,7 +75,7 @@ def start(api: str, model: str) -> dict:
             "messages": [message],
             "max_tokens": 384,
             "tools": [{"name": TOOL, "input_schema": schema}],
-            "tool_choice": {"type": "tool", "name": TOOL},
+            "tool_choice": {"type": "auto"} if auto_tools_only(model) else {"type": "tool", "name": TOOL},
         }
     if api == "chat":
         return {
@@ -279,7 +286,7 @@ def _parses_with_litellm(api, body, parse):
         return False
 
 
-def decode(api, reply, *, tool, parallel=False):
+def decode(api, reply, *, tool, parallel=False, allow_text=False):
     require(isinstance(reply, dict) and reply.get("error") is None, "upstream_error")
     if "sse" not in reply:
         return reply
@@ -294,7 +301,7 @@ def decode(api, reply, *, tool, parallel=False):
             from .native_stream import assemble_native
 
             return assemble_native(api, reply["content_type"], body, parallel=parallel)
-        return assemble(api, reply["content_type"], body, parallel=parallel)
+        return assemble(api, reply["content_type"], body, parallel=parallel, allow_text=allow_text)
 
     try:
         return parse(reply["sse"])
@@ -307,8 +314,9 @@ def decode(api, reply, *, tool, parallel=False):
         raise Violation("invalid_stream") from None
 
 
-def tool_roundtrip(api, initial, send, *, optional=False):
-    reply = decode(api, send(deepcopy(initial)), tool=True)
+def tool_reply(api, initial, send, *, optional=False, parallel=False):
+    optional = optional or (api == "messages" and initial["tool_choice"]["type"] == "auto")
+    reply = decode(api, send(deepcopy(initial)), tool=True, parallel=parallel, allow_text=optional)
     if optional:
         # A plain answer is legal in auto mode but proves nothing about tools.
         try:
@@ -317,6 +325,11 @@ def tool_roundtrip(api, initial, send, *, optional=False):
             pass
         else:
             raise Inconclusive("missing_tool_evidence")
+    return reply
+
+
+def tool_roundtrip(api, initial, send, *, optional=False):
+    reply = tool_reply(api, initial, send, optional=optional)
     receipt = secrets.token_hex(8)
     second = followup(api, initial, reply, receipt)
     finish(api, decode(api, send(second), tool=False), receipt)

@@ -35,7 +35,8 @@ def _start(api, model):
         req["input" if api == "responses" else "messages"][0]["content"] = _TASK
         tools = req["tools"]
         if api == "messages":
-            req["tool_choice"] = {"type": "any", "disable_parallel_tool_use": False}
+            choice = "auto" if c.auto_tools_only(model) else "any"
+            req["tool_choice"] = {"type": choice, "disable_parallel_tool_use": False}
         else:
             req.update(tool_choice="required", parallel_tool_calls=True)
     other = deepcopy(tools[0])
@@ -112,7 +113,7 @@ def _followup(api, req, reply, codes):
 def check(api, model, send):
     """Require the final text in task order, independent of tool call order."""
     initial = _start(api, model)
-    reply = c.decode(api, send(deepcopy(initial)), tool=True, parallel=True)
+    reply = c.tool_reply(api, initial, send, parallel=True)
     codes = {name: secrets.token_hex(8) for name in _ORDERS}
     if len(set(codes.values())) != len(codes):
         codes["quote_delivery"] += "0"

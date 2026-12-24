@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import reasoning
 from .common import label, parse_json
-from .contract import APIS
+from .contract import APIS, auto_tools_only
 from .core import Builtin
 
 FORMAT = "kya.models/1"
@@ -149,7 +149,10 @@ class Entry:
                 return "excluded/native_chat"
             if self.chat_policy == "gateway_tools" and uses_tools(case.name):
                 return "excluded/native_chat_tools"
-        needs = ("text", *_NEEDS[group]) + (("stream",) if case.stream else ())
+        required = _NEEDS[group]
+        if group == "parallel" and self.api == "messages" and auto_tools_only(self.id):
+            required = (*_TOOL, "parallel")
+        needs = ("text", *required) + (("stream",) if case.stream else ())
         for name in needs:
             if name in self.exclude:
                 return "excluded/" + name

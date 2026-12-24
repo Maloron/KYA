@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import secrets
 from dataclasses import dataclass
 
@@ -77,8 +78,19 @@ def configure(row, directory, counters):
     )
 
 
+def developer_prefix(api, model):
+    """Keep a stable message boundary before the varying tail on newer GPT models."""
+    gpt = re.match(r"gpt-(\d+)(?:[.-]|$)", model.rsplit("/", 1)[-1], re.IGNORECASE)
+    return api in ("chat", "responses") and gpt is not None and int(gpt[1]) >= 5
+
+
 def _cached(api, model, prefix, step):
     suffix = f"\nEnd of sample. Step {step}. Reply with exactly KYA_OK."
+    if developer_prefix(api, model):
+        request = contract.text_request(api, model, suffix)
+        messages = request["input" if api == "responses" else "messages"]
+        messages.insert(0, {"role": "developer", "content": prefix})
+        return request
     request = contract.text_request(api, model, prefix + suffix)
     if api == "messages":
         request["messages"][0]["content"] = [

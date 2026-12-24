@@ -1,6 +1,6 @@
 # Источники и границы матрицы KYA
 
-На 22 декабря 2026 года в [каталоге](kya/models.json) 28 идентификаторов моделей и 43 сочетания модели и API. Поле `source` указывает на один из разделов ниже. `as_of` — дата сверки источников. Доступ конкретного аккаунта и поведение стороннего шлюза требуют отдельной проверки.
+На 24 декабря 2026 года в [каталоге](kya/models.json) 28 идентификаторов моделей и 43 сочетания модели и API. Поле `source` указывает на один из разделов ниже. `as_of` — дата сверки источников. Доступ конкретного аккаунта и поведение стороннего шлюза требуют отдельной проверки.
 
 В `check` перечислены проверки, которые имеет смысл запустить. Например, поддержка параллельных вызовов позволяет проверить две функции за ход, но модель может выбрать одну. В `exclude` попадают несовместимые с текущим запросом сценарии. Если отметки нет в обоих списках, вопрос остаётся открытым. Результат `SKIPPED` ничего не говорит об успехе или ошибке поставщика.
 
@@ -10,7 +10,7 @@
 
 - [Haiku 4.5](https://platform.claude.com/docs/en/models/haiku-4-5/overview) использует бюджет токенов. Для Haiku 5.5, Opus и Sonnet 4.6 выбран адаптивный режим. Проверка отключения отправляет именно `thinking.type=disabled`.
 - У Opus и Sonnet 5.5 и 5.6, а также Fable 5.2 исключены [принудительный вызов инструментов](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use) и [полное отключение рассуждений](https://platform.claude.com/docs/en/build-with-claude/thinking/turn-off). Для [Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview) параметр `between_tools` допускает рассуждения между вызовами. Для [Opus 5.5](https://platform.claude.com/docs/en/models/opus-5-5/overview) адаптивные рассуждения всегда включены.
-- Проверки `auto.json` и `no_tool` остаются в плане. Сценарий `parallel` в KYA требует `tool_choice=any`, поэтому при исключении `forced` он тоже пропускается.
+- У этих пяти моделей в плане остаются `auto.json` и `no_tool`. В `parallel.json` и `parallel.sse` KYA [оставляет выбор за моделью](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#alternatives-to-forced-tool-use) через `tool_choice.type=auto` и просит вызвать две функции за один ход. При включённой матрице `tool`, `required` и `refs` пропускаются.
 - [PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support) и [ответы по схеме](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) проверяются отдельно. На моделях после 5.5 действуют другие гарантии соответствия схеме. Для ссылок внутри аргументов инструмента `refs` оставлен без отметки до проверки конкретного API.
 
 ## GPT · `openai-docs`

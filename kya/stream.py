@@ -184,7 +184,7 @@ def _merge_message_usage(usage, update):
     usage.update({k: v for k, v in update.items() if k != key})
 
 
-def _messages(events, expected, *, input_report=None):
+def _messages(events, expected, *, input_report=None, allow_text=False):
     stop_reason = "tool_use" if expected else "end_turn"
     state = "start"
     message, content = {}, []
@@ -262,6 +262,8 @@ def _messages(events, expected, *, input_report=None):
                 _require(isinstance(delta[key], str) and (key != "thinking" or not block.get("signature")))
                 block[key] = block.get(key, "") + delta[key]
         elif kind == "message_delta" and state == "ready":
+            if allow_text and not ids:
+                expected, stop_reason = 0, "end_turn"
             _require(not active and len(ids) == expected and obj["delta"]["stop_reason"] == stop_reason)
             if "usage" in obj:
                 _merge_message_usage(usage, obj["usage"])
@@ -339,14 +341,16 @@ def _chat(events, expected):
     return {"choices": [{"message": message, "finish_reason": "tool_calls"}]}
 
 
-def assemble(api: str, content_type: str, body: str, *, parallel: bool = False, input_report=None) -> dict:
+def assemble(
+    api: str, content_type: str, body: str, *, parallel: bool = False, input_report=None, allow_text=False
+) -> dict:
     """Validate SSE framing, order, identifiers and JSON without echoing payloads."""
     _require(api in ("messages", "chat") and isinstance(body, str) and isinstance(content_type, str))
     _require(content_type.partition(";")[0].strip().lower() == "text/event-stream")
     try:
         expected = 2 if parallel else 1
         if api == "messages":
-            return _messages(_events(body), expected, input_report=input_report)
+            return _messages(_events(body), expected, input_report=input_report, allow_text=allow_text)
         return _chat(_events(body), expected)
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("Invalid or incomplete tool stream") from None

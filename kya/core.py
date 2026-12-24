@@ -306,7 +306,12 @@ def _check(target, case, transport, *, skip=None):
                 # Decode once. The normal tool contract still checks arguments, IDs and turn two.
                 try:
                     return assemble(
-                        "messages", mime, raw, parallel=case.name == "parallel.sse", input_report=row
+                        "messages",
+                        mime,
+                        raw,
+                        parallel=case.name == "parallel.sse",
+                        input_report=row,
+                        allow_text=data.get("tool_choice", {}).get("type") == "auto",
                     )
                 except (ValueError, OverflowError):
                     raise contract.Violation(

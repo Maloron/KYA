@@ -238,6 +238,14 @@ def _probe(row, cases, matrix, directory, counters):
     settings = dict(row, reserve_usd_per_call=micros(row["reserve_usd_per_call"]))
     if case.name in quality.CASES:
         settings["quality_version"] = quality.VERSION
+    if case.name in economy.CACHE_CASES and economy.developer_prefix(api, target.model):
+        settings["cache_format"] = "developer-user/1"
+    if (
+        api == "messages"
+        and case.name.partition(".")[0] in ("tool", "refs", "parallel")
+        and contract.auto_tools_only(target.model)
+    ):
+        settings["tool_choice"] = "auto"
     if audit and audit.counts:
         check(tokens >= audit.counts[-1])
     if audit and audit.counter_digest:

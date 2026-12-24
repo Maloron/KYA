@@ -1,5 +1,6 @@
 """End-to-end offline evidence, from synthetic calls to read-only statement reconciliation."""
 
+import hashlib
 import json
 import os
 import socket
@@ -140,6 +141,82 @@ def test_same_prefix_and_intervals_with_independent_control(runner, monkeypatch,
     runner.clock.now += 3600
     runner("monitor", "--send", doc=doc)
     assert sent[4] != sent[0]
+
+
+@pytest.mark.parametrize("api,field", [("chat", "messages"), ("responses", "input")])
+@pytest.mark.parametrize("case,model", [("cache.json", "gpt-5.6-sol"), ("cache.sse", "openai/gpt-6-astra")])
+def test_gpt_cache_message_boundary_and_cost_on_wire(runner, monkeypatch, api, field, case, model):
+    doc = config(api=api)
+    doc["targets"][0].update(case=case, model=model, provider_model="deployment-a")
+    p = parse(doc).probes[0]
+    monkeypatch.setenv(p.endpoint.env, "fixture-key")
+    sent = []
+
+    def respond(req, endpoint, key, cap, **kwargs):
+        _, payload = live._wire(req, endpoint, cap, include_usage=p.include_usage)
+        sent.append(json.loads(payload))
+        return economy.synthetic(p, req)
+
+    monkeypatch.setattr(live, "_post", respond)
+    runner.clock.sleep = lambda seconds: setattr(runner.clock, "now", runner.clock.now + seconds)
+    result = runner("monitor", "--send", doc=doc)[0]
+    assert len(sent) == result["calls"] == 4
+    for step, body in enumerate(sent, 1):
+        head, tail = body[field]
+        assert head["role"] == "developer" and head["content"].count(" green") == 4096
+        assert tail == {
+            "role": "user",
+            "content": f"\nEnd of sample. Step {step}. Reply with exactly KYA_OK.",
+        }
+        assert body["model"] == "deployment-a"
+        if api == "responses":
+            assert body["store"] is False
+    a, b, c, control = [body[field][0] for body in sent]
+    assert a == b == c and control != a
+    report = runner("history")[0]["targets"][0]["economics"]
+    assert report["warm"]["hits"] == 2 and report["control"]["hits"] == 0
+    assert report["cache"]["input_tokens"] == 16512 and report["cache"]["read_tokens"] == 8192
+    assert report["expected_usd"] == "0.0184384"
+
+
+@pytest.mark.parametrize("api,field", [("chat", "messages"), ("responses", "input")])
+@pytest.mark.parametrize("model", ["gpt-4.1", "gpt-oss-20b", "other/gemini-test"])
+def test_legacy_and_compatible_models_keep_one_user_message(api, field, model):
+    body = economy._cached(api, model, "sample", 1)
+    assert body[field] == [
+        {"role": "user", "content": "sample\nEnd of sample. Step 1. Reply with exactly KYA_OK."}
+    ]
+
+
+@pytest.mark.parametrize(
+    "api,model,case,changed",
+    [
+        ("chat", "gpt-5.6-sol", "cache.json", True),
+        ("responses", "openai/gpt-6-astra", "cache.sse", True),
+        ("chat", "gpt-4.1", "cache.json", False),
+        ("responses", "other-model", "cache.sse", False),
+        ("messages", "claude-test", "cache.json", False),
+        ("chat", "gpt-5.6-sol", "text.sse", False),
+    ],
+)
+def test_only_new_gpt_cache_format_requires_fresh_target_id(runner, api, model, case, changed):
+    doc = config(api=api)
+    row = doc["targets"][0]
+    row.update(case=case, model=model)
+    if case == "text.sse":
+        row.pop("prefix_words")
+        row.pop("gap_sec")
+    settings = dict(row, reserve_usd_per_call=20000)
+    old = hashlib.sha256(json.dumps(["kya.checks/1", settings, None], sort_keys=True).encode()).hexdigest()
+    assert (parse(doc).probes[0].signature != old) is changed
+    if changed:
+        runner("monitor", "--simulate", doc=doc)
+        with closing(sqlite3.connect(runner.db)) as db, db:
+            db.execute("UPDATE targets SET signature=? WHERE target=?", (old, row["id"]))
+        runner("monitor", "--simulate", doc=doc, code=2)
+        row["id"] = "fresh-cache"
+        runner("monitor", "--simulate", doc=doc)
+        assert runner("history")[0]["daily_calls_reserved"] == 8
 
 
 def mock_chat(monkeypatch, doc, modify):
