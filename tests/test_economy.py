@@ -143,6 +143,57 @@ def test_same_prefix_and_intervals_with_independent_control(runner, monkeypatch,
     assert sent[4] != sent[0]
 
 
+@pytest.mark.parametrize("case", ["cache.json", "cache.sse"])
+def test_explicit_responses_cache_has_one_stable_boundary_and_separate_history(runner, monkeypatch, case):
+    doc = config(api="responses")
+    target = doc["targets"][0]
+    target.update(case=case, model="gpt-6.2-sol", provider_model="deployment")
+    before = parse(doc).probes[0]
+    target["explicit_cache"] = False
+    assert parse(doc).probes[0].signature == before.signature
+    target["explicit_cache"] = True
+    plan = parse(doc)
+    p = plan.probes[0]
+    assert plan.plan()["targets"][0]["explicit_cache"] is True
+    assert p.signature != before.signature
+    monkeypatch.setenv(p.endpoint.env, "fixture-key")
+    runner.clock.sleep = lambda seconds: setattr(runner.clock, "now", runner.clock.now + seconds)
+    sent = []
+
+    def respond(req, endpoint, key, cap, **kwargs):
+        _, payload = live._wire(req, endpoint, cap)
+        sent.append(json.loads(payload))
+        return economy.synthetic(p, req)
+
+    monkeypatch.setattr(live, "_post", respond)
+    report = runner("monitor", "--send", doc=doc)[0]["economics"]
+    assert report["explicit_cache"] is True and report["cache_status"] == "reuse"
+    assert len(sent) == 4
+    heads = []
+    for data in sent:
+        assert data["prompt_cache_options"] == {"mode": "explicit"}
+        assert data["model"] == "deployment"
+        head, tail = data["input"]
+        assert head["role"] == "developer" and tail["role"] == "user"
+        (part,) = head["content"]
+        assert part["type"] == "input_text" and part["prompt_cache_breakpoint"] == {"mode": "explicit"}
+        assert json.dumps(data).count("prompt_cache_breakpoint") == 1
+        heads.append(part["text"])
+    assert heads[0] == heads[1] == heads[2] and heads[0] != heads[3]
+    assert len({data["input"][1]["content"] for data in sent}) == 4
+
+
+@pytest.mark.parametrize(
+    "api,flag",
+    [("chat", True), ("gemini", True), ("messages", True), ("responses", 1), ("responses", "false")],
+)
+def test_explicit_cache_requires_opt_in_on_responses(api, flag):
+    doc = config(api=api)
+    doc["targets"][0]["explicit_cache"] = flag
+    with pytest.raises(ValueError):
+        parse(doc)
+
+
 @pytest.mark.parametrize("api,field", [("chat", "messages"), ("responses", "input")])
 @pytest.mark.parametrize("case,model", [("cache.json", "gpt-5.6-sol"), ("cache.sse", "openai/gpt-6-astra")])
 def test_gpt_cache_message_boundary_and_cost_on_wire(runner, monkeypatch, api, field, case, model):

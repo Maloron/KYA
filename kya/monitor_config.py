@@ -99,6 +99,7 @@ class Schedule:
                     "interval_sec": p.interval,
                     **({"utc_offset_sec": p.utc_offset_sec} if p.utc_offset_sec is not None else {}),
                     "max_tokens": p.tokens,
+                    **({"explicit_cache": True} if p.audit and p.audit.explicit_cache else {}),
                     **(
                         {"prefix_words": p.audit.words, "gap_sec": p.audit.gap}
                         if p.case.name in economy.CACHE_CASES
@@ -236,6 +237,8 @@ def _probe(row, cases, matrix, directory, counters):
         check("max_tokens" not in row)
     # Store only a digest of route/config. Never persist URLs, key names or key values.
     settings = dict(row, reserve_usd_per_call=micros(row["reserve_usd_per_call"]))
+    if settings.get("explicit_cache") is False:
+        settings.pop("explicit_cache")
     if case.name in quality.CASES:
         settings["quality_version"] = quality.VERSION
     if case.name in economy.CACHE_CASES and economy.developer_prefix(api, target.model):

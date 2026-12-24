@@ -19,7 +19,7 @@ PROMPTS = tuple(
     + "\nWrite the integers from 1 through 80 in ascending order, separated by spaces. No other text."
     for size in (0, 512, 2048)
 )
-FIELDS = {"tariff", "tokenizer", "prefix_words", "gap_sec", "id_source"}
+FIELDS = {"tariff", "tokenizer", "prefix_words", "gap_sec", "id_source", "explicit_cache"}
 CACHE_CASES = {"cache.json", "cache.sse"}
 TOKEN_CASES = {"tokens.json", "tokens.sse"}
 SERIES = CACHE_CASES | TOKEN_CASES
@@ -34,6 +34,7 @@ class Audit:
     counts: tuple
     counter_kind: str | None
     counter_digest: str | None
+    explicit_cache: bool = False
 
 
 def configure(row, directory, counters):
@@ -45,8 +46,11 @@ def configure(row, directory, counters):
         return None
     if name not in SERIES and name not in ("text.json", "usage.json", "text.sse", "speed.sse"):
         raise ValueError("unsupported audit scenario")
-    if name not in CACHE_CASES and {"gap_sec", "prefix_words"}.intersection(row):
+    if name not in CACHE_CASES and {"gap_sec", "prefix_words", "explicit_cache"}.intersection(row):
         raise ValueError("unexpected cache settings")
+    explicit = row.get("explicit_cache", False)
+    if type(explicit) is not bool or (explicit and row["api"] != "responses"):
+        raise ValueError("explicit_cache requires a Responses cache probe")
     words = row.get("prefix_words", 4096)
     gap = row.get("gap_sec", 2 if name in CACHE_CASES else 0)
     if type(words) is not int or not 256 <= words <= 32768 or type(gap) is not int or not 0 <= gap <= 30:
@@ -75,6 +79,7 @@ def configure(row, directory, counters):
         lengths,
         counter.kind if counter else None,
         counter.digest if counter else None,
+        explicit,
     )
 
 
@@ -84,12 +89,18 @@ def developer_prefix(api, model):
     return api in ("chat", "responses") and gpt is not None and int(gpt[1]) >= 5
 
 
-def _cached(api, model, prefix, step):
+def _cached(api, model, prefix, step, *, explicit=False):
     suffix = f"\nEnd of sample. Step {step}. Reply with exactly KYA_OK."
-    if developer_prefix(api, model):
+    if explicit or developer_prefix(api, model):
         request = contract.text_request(api, model, suffix)
         messages = request["input" if api == "responses" else "messages"]
-        messages.insert(0, {"role": "developer", "content": prefix})
+        content = prefix
+        if explicit:
+            request["prompt_cache_options"] = {"mode": "explicit"}
+            content = [
+                {"type": "input_text", "text": prefix, "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ]
+        messages.insert(0, {"role": "developer", "content": content})
         return request
     request = contract.text_request(api, model, prefix + suffix)
     if api == "messages":
@@ -109,7 +120,9 @@ def scenario(name, audit):
 
             prefix = fresh()
             for step in (1, 2, 3, 4):
-                body = _cached(api, model, fresh() if step == 4 else prefix, step)
+                body = _cached(
+                    api, model, fresh() if step == 4 else prefix, step, explicit=audit.explicit_cache
+                )
                 contract.finish(api, contract.decode(api, send(body), tool=False), "KYA_OK")
         else:
             for text in PROMPTS:

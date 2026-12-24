@@ -66,6 +66,8 @@ def series(p, rows):
     elif not data["complete_usage"]:
         signal = "unknown"
     if p.case.name in economy.CACHE_CASES:
+        if p.audit.explicit_cache:
+            data["explicit_cache"] = True
         state = data["cache_status"] = _cache_signal(rows)
         if signal == "clear":
             signal = {"reuse": "clear", "no_reuse": "no_reuse"}.get(state, "unknown")
