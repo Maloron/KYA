@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import pytest
 
-from kya import Request, Target
+from kya import Request, Target, contract, usage
 from kya.contract import APIS
 from kya.meter import cache_summary, normalize
 from kya.usage import SHORT, _request, demo_reply
@@ -71,6 +71,50 @@ def test_openai_subsets_never_double_count(api):
     unknown(normalize(api, raw, 3), "invalid")
     del raw["usage"]["total_tokens"]
     unknown(normalize(api, raw, 3), "missing")
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_cache_splits_count_repeated_aliases_once_and_validate_mirrors(api):
+    from kya.billing import price
+
+    raw = reply(api)
+    key, other = ("prompt", "input") if api == "chat" else ("input", "prompt")
+    details = raw["usage"][key + "_tokens_details"] = {
+        "cached_tokens": 2,
+        "cached_read_tokens": 2,
+        "cache_write_tokens": 7,
+        "cached_write_tokens": 7,
+    }
+    row = normalize(api, raw, 128)
+    assert row["input_tokens"] == 12 and row["read_tokens"] == 2 and row["write_tokens"] == 7
+    rates = {"input": "2", "read": "1", "output": "4"}
+    assert price(rates, dict(row, api=api))["cost_status"] == "missing_rate"
+    assert price(rates | {"write": "3"}, dict(row, api=api))["expected_usd"] == "0.000041"
+    del details["cached_tokens"], details["cache_write_tokens"]
+    assert normalize(api, raw, 128) == row
+    raw["usage"][other + "_tokens_details"] = {"cache_write_tokens": 6}
+    unknown(normalize(api, raw, 128), "invalid")
+    with pytest.raises(contract.Violation, match="usage_subset"):
+        usage.usage(api, "sample", lambda _: raw)
+    del raw["usage"][key + "_tokens_details"]
+    assert normalize(api, raw, 128)["write_tokens"] is None
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"cached_read_tokens": 1, "cached_tokens": 0},
+        {"cached_write_tokens": 2, "cache_write_tokens": 3},
+        {"cached_tokens": 9, "cache_write_tokens": 4},
+        {"cache_write_tokens": False},
+        {"cached_write_tokens": 1.0},
+        {"cached_read_tokens": -1},
+    ],
+)
+def test_cache_extensions_reject_conflicts_and_invalid_types(details):
+    raw = reply("responses")
+    raw["usage"]["input_tokens_details"] = details
+    unknown(normalize("responses", raw, 128), "invalid")
 
 
 @pytest.mark.parametrize("api", ["chat", "responses"])

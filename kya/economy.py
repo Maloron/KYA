@@ -163,7 +163,7 @@ def synthetic(p, request, sample=None):
             a + "_tokens": inp,
             b + "_tokens": out,
             "total_tokens": inp + out,
-            a + "_tokens_details": {"cached_tokens": read},
+            a + "_tokens_details": {"cached_tokens": read, "cache_write_tokens": 0},
             b + "_tokens_details": {"reasoning_tokens": 0},
         }
     if p.case.stream:
@@ -260,6 +260,7 @@ def observation(p, turn, reply, clock, gap_ms):
         request_hash=request_hash,
         id_source=source if request_hash else None,
         gap_ms=gap_ms,
+        **({"phases": clock.phases()} if clock else {}),
     )
 
 

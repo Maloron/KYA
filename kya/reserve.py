@@ -30,6 +30,7 @@ def checked_observations(p, data, count):
     )
     available = iter(stages[:count])
     priced = []
+    checked = []
     for r in rows:
         check(r["stage"] in available)
         code = r["http"]
@@ -39,9 +40,21 @@ def checked_observations(p, data, count):
         if r["usage_status"] == "ok":
             check(code == 200 and type(r["output_tokens"]) is int and 1 <= r["output_tokens"] <= p.tokens)
             check(r["reasoning_tokens"] is None or r["reasoning_tokens"] < r["output_tokens"])
-            check(p.target.api == "messages" or not r["write_tokens"])
+            check(p.target.api != "gemini" or not r["write_tokens"])
+            check(p.target.api == "messages" or not r.get("write_1h_tokens"))
             check(p.target.api == "gemini" or not r["tool_tokens"])
         price = billing.price(p.audit.tariff, dict(r, api=p.target.api))
+        checked.append(dict(r, **price))
+        # Older ledgers assumed no writes for OpenAI APIs. Validate the historical
+        # amount but exclude it from reserve recommendations if the split matters.
+        if (
+            p.target.api in ("chat", "responses")
+            and "cache_write_accounting" not in data
+            and price["cost_status"] == "unknown_split"
+            and r["write_tokens"] is None
+            and r["cost_status"] in ("ok", "missing_rate")
+        ):
+            price = billing.price(p.audit.tariff, dict(r, api=p.target.api, write_tokens=0))
         check(price["cost_status"] == r["cost_status"] and price["expected_usd"] == r["expected_usd"])
         check(r["usage_status"] != "ok" or price["cost_status"] != "invalid_usage")
         if price["cost_status"] == "ok":
@@ -53,7 +66,7 @@ def checked_observations(p, data, count):
         check(data["expected_usd"] == billing.sum_usd(priced))
         guard = sum(billing.extra_micros(price, p.reserve) for price in priced)
         check(type(data["reserve_overrun_micros"]) is int and data["reserve_overrun_micros"] == guard)
-    return rows
+    return checked
 
 
 def _history(db, p, since, now, version):

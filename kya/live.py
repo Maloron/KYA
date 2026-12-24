@@ -150,6 +150,7 @@ def _post(req, endpoint, key, cap, *, timing=None, timeout=90):
         conn.request("POST", path, body=body, headers=headers)
         sock = getattr(conn, "sock", None)
         if timing is not None:
+            timing.dispatched()
             timing.arm(sock, timeout)
         response = conn.getresponse()
         mime = response.getheader("Content-Type") or ""
@@ -280,6 +281,12 @@ def _explain(row):
         row["hint"] = (
             f"Ход {info['turn']}. Ожидался Content-Type {info['expected']}, {actual}. "
             "Проверьте, совпадает ли заголовок с форматом ответа."
+        )
+    elif row.get("stream_difference") == "reasoning_encrypted_content":
+        row["hint"] = (
+            "Текст в потоке совпал с ожидаемым. Строгая проверка не прошла, потому что "
+            "`encrypted_content` в элементе reasoning различается между "
+            "`response.output_item.done` и `response.completed`."
         )
     elif row.get("stream_profile_hint") and row["target"] == "candidate":
         row["hint"] = (

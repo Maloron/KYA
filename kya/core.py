@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from . import contract
 from .common import label, parse_json
 from .stream import assemble, litellm_stream
-from .stream_errors import failure_reason, json_failure_reason
+from .stream_errors import failure_reason, json_failure_reason, responses_encrypted_only
 
 
 @dataclass(frozen=True)
@@ -91,8 +91,13 @@ class Builtin(Scenario):
     """Only bundled checks have defined capability requirements in the model matrix."""
 
 
+class _EncryptedContentMismatch(contract.Violation):
+    """The visible text probe passed, but the two reasoning snapshots differed."""
+
+
 def _text(api, model, send, *, no_tools=False):
-    task = "Reply with exactly KYA_OK."
+    expected = "KYA_OK"
+    task = f"Reply with exactly {expected}."
     if no_tools:
         req = contract.start(api, model)
         if api == "gemini":
@@ -103,7 +108,17 @@ def _text(api, model, send, *, no_tools=False):
             req["input" if api == "responses" else "messages"][0]["content"] = task
     else:
         req = contract.text_request(api, model, task)
-    reply = contract.decode(api, send(req), tool=False)
+    raw = send(req)
+    try:
+        reply = contract.decode(api, raw, tool=False)
+    except contract.Violation as error:
+        if (
+            api == "responses"
+            and str(error) == "invalid_stream"
+            and responses_encrypted_only(raw["sse"], expected)
+        ):
+            raise _EncryptedContentMismatch("invalid_stream") from None
+        raise
     if no_tools and api == "messages":
         blocks = reply["content"]
         contract.require(
@@ -111,7 +126,7 @@ def _text(api, model, send, *, no_tools=False):
         )
         if reply.get("stop_reason") == "end_turn":
             contract.require(any(b["type"] == "text" for b in blocks), "empty_response")
-    contract.finish(api, reply, "KYA_OK")
+    contract.finish(api, reply, expected)
 
 
 def _no_tools(api, model, send):
@@ -353,6 +368,8 @@ def _check(target, case, transport, *, skip=None):
     except contract.Violation as error:
         row["status"] = "FAIL"
         row["reason"] = _diagnostic(case, error, "custom_check_failed")
+        if isinstance(error, _EncryptedContentMismatch):
+            row.update(functional_status="PASS", stream_difference="reasoning_encrypted_content")
         if isinstance(error, contract.LiteLLMFraming) and target.stream_profile == "strict":
             row["stream_profile_hint"] = "litellm"
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError, OverflowError):

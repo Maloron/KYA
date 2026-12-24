@@ -53,6 +53,8 @@ def _totals(rows):
 
 def series(p, rows):
     data = {"rows": rows, "tariff": p.audit.tariff, **_totals(rows)}
+    if p.target.api in ("chat", "responses"):
+        data["cache_write_accounting"] = True
     data["reserve_overrun_micros"] = sum(
         billing.extra_micros(r["expected_usd"], p.reserve) for r in rows if r["expected_usd"] is not None
     )

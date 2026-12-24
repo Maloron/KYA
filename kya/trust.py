@@ -320,6 +320,7 @@ def _assess(
             "scored": scored,
             "runs": len(fp_reports),
             "alternatives": signal.get("alternatives", {}),
+            **({"possible_redirect": signal["possible_redirect"]} if "possible_redirect" in signal else {}),
             "controls": {p: r["fingerprint"] for p, r in b.items()},
             "control_status": {p: r["status"] for p, r in b.items()},
         },
@@ -341,6 +342,11 @@ def describe(result):
                 if form != "object"
             ),
             f"- Dubias · {fp['verdict']} · оценено {fp['scored']}/{fp['runs']} · контроль — {fp['controls'] or 'нет'}",
+            *(
+                [f"- {identity._redirect_note(fp['possible_redirect'])}"]
+                if fp.get("possible_redirect")
+                else []
+            ),
             f"- Качество · {q['status']} · верно {q.get('correct', 0)}/{q.get('graded', 0)}",
             f"- Совпадения API и отпечатка на одной площадке · {', '.join(result['aligned']) or 'нет'}",
             f"- {hosting.LABELS[result['hosting_hint']]} · данные за сутки — {'да' if result['fresh'] else 'нет'}",

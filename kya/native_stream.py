@@ -197,6 +197,10 @@ def _gemini(events, parallel):
             stopped = True
     _require(stopped and role and (calls or any(p["text"] for p in parts if not p.get("thought"))))
     _require(not parallel or calls == 2)
+    if calls:
+        # A bare empty SSE text fragment can become a Part with no data on tool replay.
+        # Keep signed and annotated parts verbatim, even when their text is empty.
+        parts = [part for part in parts if part != {"text": ""}]
     reply = {"candidates": [{"content": {"role": role, "parts": parts}, "finishReason": "STOP"}]}
     # Earlier chunks may carry partial counts. Only use the terminal metadata.
     if "usageMetadata" in event:

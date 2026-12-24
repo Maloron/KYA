@@ -201,6 +201,14 @@ def test_responses_preserves_the_reasoning_summary_and_both_calls():
     _invalid("responses", frames)
 
 
+def test_gemini_empty_text_between_streamed_calls_keeps_both_calls_and_ids():
+    first, second, stop = _frames("gemini")
+    blank = {"candidates": [{"content": {"parts": [{"text": ""}]}}]}
+    row, seen = _run("gemini", first=[first, blank, second, stop])
+    assert row["status"] == "PASS"
+    assert seen[-1].body["contents"][1] == parallel._demo_first("gemini")["candidates"][0]["content"]
+
+
 def test_gemini_complete_parts_in_a_single_event_with_optional_ids_and_signed_thought():
     first = parallel._demo_first("gemini")
     content = first["candidates"][0]["content"]

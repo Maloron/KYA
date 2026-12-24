@@ -133,6 +133,7 @@ class Timing:
     def __init__(self, *, include_usage=True):
         self.include_usage = include_usage
         self.started = self.headers = self.first = self.ended = self.tokens = None
+        self.sent = None
         self.chat_finished = False
         self.id_source = self.request_hash = None
         self.last_text = self.visible_tokens = None
@@ -152,6 +153,21 @@ class Timing:
 
     def start(self):
         self.started = perf_counter()
+
+    def dispatched(self):
+        self.sent = perf_counter()
+
+    def phases(self):
+        """Local send includes connection setup. Header wait includes network transit."""
+
+        def duration(start, end):
+            return round((end - start) * 1000, 3) if start is not None and end is not None else None
+
+        return {
+            "connect_and_send_ms": duration(self.started, self.sent),
+            "wait_headers_ms": duration(self.sent, self.headers),
+            "receive_ms": duration(self.headers, self.ended),
+        }
 
     def finish(self):
         if self.ended is None:

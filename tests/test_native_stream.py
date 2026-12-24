@@ -122,6 +122,48 @@ def test_gemini_retains_signatures_order_and_optional_id(with_id):
     assert result["id"] == "f" if with_id else "id" not in result
 
 
+def test_gemini_tool_replay_skips_only_bare_empty_sse_text():
+    frames = gemini()
+    thought, call = [e["candidates"][0]["content"]["parts"][0] for e in frames[:2]]
+    retained = [
+        {"text": " "},
+        {"text": "", "thoughtSignature": "signed"},
+        {"text": "", "thought": True},
+        {"text": "", "thought": False},
+    ]
+    frames[-1]["candidates"][0]["content"] = {"parts": [{"text": ""}, *retained]}
+    reply = assemble_native("gemini", MIME, stream(frames))
+    req = contract.followup("gemini", contract.start("gemini", "test"), reply, RECEIPT)
+    assert req["contents"][1]["parts"] == [thought, call, *retained]
+    assert req["contents"][2]["parts"][0]["functionResponse"]["id"] == "f"
+
+
+def test_gemini_text_only_stream_keeps_empty_text():
+    frames = gemini()
+    parts = [{"text": RECEIPT}, {"text": ""}]
+    frames[1]["candidates"][0]["content"]["parts"] = parts
+    reply = assemble_native("gemini", MIME, stream(frames))
+    assert reply["candidates"][0]["content"]["parts"][-2:] == parts
+
+
+def test_gemini_json_tool_replay_keeps_empty_text():
+    call = gemini()[1]["candidates"][0]["content"]["parts"][0]
+    content = {"role": "model", "parts": [call, {"text": ""}]}
+    reply = {"candidates": [{"finishReason": "STOP", "content": content}]}
+    req = contract.followup("gemini", contract.start("gemini", "test"), reply, RECEIPT)
+    assert req["contents"][1]["parts"] == [call, {"text": ""}]
+
+
+@pytest.mark.parametrize(
+    "part", [{}, {"text": None}, {"thoughtSignature": "sig"}, {"text": "", "thought": 0}]
+)
+def test_gemini_tool_stream_still_rejects_malformed_parts(part):
+    frames = gemini()
+    frames[-1]["candidates"][0]["content"] = {"parts": [part]}
+    with pytest.raises(ValueError):
+        assemble_native("gemini", MIME, stream(frames))
+
+
 def test_gemini_text_in_multiple_chunks_ignores_thoughts():
     frames = gemini()
     frames[1]["candidates"][0]["content"]["parts"] = [{"text": "test"}]

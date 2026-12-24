@@ -38,22 +38,6 @@ def _creation(block):
     return total, long or 0
 
 
-def _check_mirrors(block):
-    """A second OpenAI spelling can contradict but never replace a native field."""
-    for chat, responses, detail in (
-        ("prompt_tokens", "input_tokens", "cached_tokens"),
-        ("completion_tokens", "output_tokens", "reasoning_tokens"),
-    ):
-        totals = {usage._count(block, key) for key in (chat, responses) if key in block}
-        require(len(totals) <= 1, "usage_total")
-        limit = next(iter(totals), _MAX)
-        require(limit <= _MAX, "invalid_token_count")
-        parts = {usage._subset(block.get(key + "_details"), detail, limit) for key in (chat, responses)}
-        require(len(parts - {None}) <= 1, "usage_subset")
-        if detail == "reasoning_tokens" and totals:
-            require(limit not in parts, "empty_output_usage")
-
-
 def _normalize(api, reply, cap):
     require(api in APIS and type(cap) is int and 0 < cap <= _MAX, "invalid_usage")
     require(isinstance(reply, dict) and reply.get("error") is None, "upstream_error")
@@ -67,8 +51,6 @@ def _normalize(api, reply, cap):
         if write is not None and "cache_creation_input_tokens" not in block:
             # An all-cache input may be represented only by the two TTL buckets.
             reply = {"usage": dict(block, cache_creation_input_tokens=write)}
-    elif api in ("chat", "responses"):
-        _check_mirrors(block)
     # Share the same native type, subtotal, cap and visible-output checks as usage.json.
     visible = usage._check_usage(api, reply, cap)
     require(visible != 0, "empty_output_usage")
@@ -86,7 +68,7 @@ def _normalize(api, reply, cap):
     else:
         inp, out = ("prompt", "completion") if api == "chat" else ("input", "output")
         prompt = block[inp + "_tokens"]
-        read = (block.get(inp + "_tokens_details") or {}).get("cached_tokens")
+        read, write = usage._prompt_cache(block.get(inp + "_tokens_details"), prompt)
         output = block[out + "_tokens"]
     require(prompt + output + tool <= _MAX, "invalid_token_count")
     # Gemini validates total = prompt + candidates + thoughts + tools, so an

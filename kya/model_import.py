@@ -26,7 +26,12 @@ _FAMILIES = {
 }
 # https://aistudio.google.com/docs/deprecations — these endpoints forward to
 # a different model, even when the snapshot has no shutdown date.
-_REDIRECTED = {"gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.7-flash"}
+GOOGLE_REDIRECTS = {
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+}
 _SPECIALIZED = re.compile(r"(?:^|-)(?:audio|realtime|tts|gemma|robotics|search)(?:-|$)")
 _PUBLIC_ID = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*")
 
@@ -130,7 +135,7 @@ def _model_rows(models, model_id, day):
     if not _PUBLIC_ID.fullmatch(label(model_id)):
         raise ValueError("Expected a public model ID")
     model = _native(models, model_id)
-    if model_id in _REDIRECTED or model_id.endswith("-latest"):
+    if model_id in GOOGLE_REDIRECTS or model_id.endswith("-latest"):
         raise _Excluded("alias")
     if model.get("mode") not in ("chat", "responses") or _SPECIALIZED.search(model_id):
         raise _Excluded("out_of_scope")

@@ -62,6 +62,23 @@ def frame(obj):
     return b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n"
 
 
+def test_exchange_phases_are_separate_and_missing_times_stay_unknown(wire):
+    wire.events = [(0.08, b"{}")]
+    wire.exchange("responses", stream=False)
+    phases = wire.observer.phases()
+    assert phases == {"connect_and_send_ms": 10, "wait_headers_ms": 10, "receive_ms": 60}
+    assert sum(phases.values()) == wire.observer.metrics()["total_ms"]
+    wire.now = 0
+    wire.error = True
+    with pytest.raises(OSError):
+        wire.exchange("chat")
+    assert wire.observer.phases() == {
+        "connect_and_send_ms": 10,
+        "wait_headers_ms": None,
+        "receive_ms": None,
+    }
+
+
 @pytest.mark.parametrize(
     "api,early,text,finish",
     [

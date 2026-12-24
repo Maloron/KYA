@@ -2,7 +2,7 @@
 
 from .meter import _MAX
 from .stream import _events, _merge_message_usage, _require
-from .usage import _count, _subset
+from .usage import _count, _prompt_cache, _subset
 
 
 def _snapshot(api, frame):
@@ -41,8 +41,9 @@ def _snapshot(api, frame):
 def _prompt(api, seen, final):
     """Return a lower bound and whether all fixed input components are known."""
     if api != "messages":
-        _require(seen.get("read", 0) <= seen.get("input", _MAX))
-        return seen.get("input", seen.get("read", 0)), "input" in seen
+        cached = seen.get("read", 0) + seen.get("write", 0)
+        _require(cached <= seen.get("input", _MAX))
+        return seen.get("input", cached), "input" in seen
     split = seen.get("short", 0) + seen.get("long", 0)
     write = seen.get("write", split)
     # The other TTL may arrive in the delta. On the merged result meter._creation
@@ -141,7 +142,9 @@ def _observe(api, block, seen, final):
         for inp, out in (("prompt", "completion"), ("input", "output")):
             count("input", inp + "_tokens")
             count("output", out + "_tokens")
-            detail("read", inp + "_tokens_details", "cached_tokens")
+            read, write = _prompt_cache(block.get(inp + "_tokens_details"), _MAX)
+            record("read", read)
+            record("write", write)
             detail("thinking", out + "_tokens_details", "reasoning_tokens")
     if api != "gemini" and {"output", "thinking"} <= current.keys():
         visible = current["output"] - current["thinking"]

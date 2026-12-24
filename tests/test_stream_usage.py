@@ -47,6 +47,28 @@ def test_chat_one_billable_result_with_or_without_usage_trailer(where):
     assert meter.normalize("chat", obj, 128)["output_tokens"] == 4
 
 
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize(
+    "early,final",
+    [
+        ({"cached_read_tokens": 8}, {"cached_tokens": 0}),
+        ({"cache_write_tokens": 7}, {"cached_write_tokens": 1}),
+        ({"cached_tokens": 6}, {"cache_write_tokens": 6}),
+        ({"cached_write_tokens": -10}, {}),
+    ],
+)
+def test_cache_splits_cannot_conflict_across_events(api, early, final):
+    events = frames(api)
+    if api == "chat":
+        events[0]["usage"] = {"prompt_tokens_details": early}
+        events[-1]["usage"] = dict(CHAT, prompt_tokens_details=final)
+    else:
+        opening = {"status": "in_progress", "usage": {"input_tokens_details": early}}
+        events.insert(0, {"type": "response.in_progress", "response": opening})
+        events[-1]["response"]["usage"] = dict(RESPONSES, input_tokens_details=final)
+    invalid(api, capture(api, events))
+
+
 def test_litellm_placeholder_already_normalized_by_caller():
     events = [dict(f, id="m") for f in frames("chat")]
     events.append({"id": "m", "choices": [{"index": 0, "delta": {}}], "usage": CHAT})

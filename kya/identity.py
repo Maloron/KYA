@@ -9,8 +9,25 @@ from .common import label
 from .core import active_targets
 from .evidence import validate_plan
 from .fingerprint import _ALIASES
+from .model_import import GOOGLE_REDIRECTS
 
 MIN_RUNS = 3
+
+
+def possible_redirect(model, leader, platform=None):
+    """Keep both raw IDs. An unknown route may use the Developer API, but Vertex is distinct."""
+    if platform in (None, "google"):
+        for old, new in GOOGLE_REDIRECTS.items():
+            if (model == old and leader in (old, new)) or (model == new and leader == old):
+                return {"from": old, "to": new}
+    return None
+
+
+def _redirect_note(redirect):
+    return (
+        f"В Gemini Developer API Google перенаправляет {redirect['from']} на {redirect['to']}. "
+        "По этому отпечатку нельзя подтвердить точную версию или подмену. Уточните площадку."
+    )
 
 
 def _require(condition):
@@ -180,6 +197,9 @@ def _window(reports, ids, binding=None, *, target="candidate"):
     )
     environments = {side: hosting.summarize(values) for side, values in observed.items()}
     platform = meta.get("platform")
+    redirect = None
+    if scored and len(alternatives) <= 1:
+        redirect = possible_redirect(expected, next(iter(alternatives), expected), platform)
     candidate = environments["candidate"]
     conflict = environments["reference"] != "unknown" or candidate == "conflicting"
     if platform and candidate not in ("unknown", f"{platform}_possible"):
@@ -196,6 +216,7 @@ def _window(reports, ids, binding=None, *, target="candidate"):
         or len(alternatives) > 1
         or (top1 and alternatives)
         or same_release
+        or redirect
     ):
         verdict = "AMBIGUOUS"
     elif missing_pair:
@@ -228,6 +249,8 @@ def _window(reports, ids, binding=None, *, target="candidate"):
         "check_platform": bool(conflict or (alternatives and cross_platform)),
         "verdict": verdict,
     }
+    if redirect:
+        summary["possible_redirect"] = redirect
     return summary, binding
 
 
@@ -282,6 +305,8 @@ def _describe_window(summary, title):
             "Проверьте площадку и повторите на той же версии модели в той же среде. "
             "Рейтинг Dubias сохранён."
         )
+    if redirect := summary.get("possible_redirect"):
+        explanations["AMBIGUOUS"] = _redirect_note(redirect)
     lines = [
         f"### {title} · {summary['first_at']} — {summary['last_at']}",
         f"**{verdict}** · {explanations[verdict]}",

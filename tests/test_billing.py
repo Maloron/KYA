@@ -35,6 +35,15 @@ def billed(amount, digest=FIRST):
     return {"request_id": digest, "amount_usd": amount}
 
 
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_missing_write_split_is_unknown_only_when_it_affects_price(api):
+    rates = RATES | {"write": "3"}
+    assert price(rates, usage(api=api))["cost_status"] == "unknown_split"
+    assert price(rates, usage(api=api, write_tokens=0)) == price(RATES, usage(api=api))
+    assert price(rates, usage(api=api, read_tokens=100))["cost_status"] == "ok"
+    assert price(RATES | {"write": "2"}, usage(api=api))["cost_status"] == "ok"
+
+
 @pytest.mark.parametrize(
     "bad",
     [

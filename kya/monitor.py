@@ -160,8 +160,11 @@ def _measure(p, key, now, block, sample=None):
     row = core.run_suite([p.target], {p.name: send}, max_calls=case.calls, scenarios=[case])["rows"][0]
     reason = failure or row["reason"]
     values = _metrics(clocks, p.tokens)
-    if "tool_input_format" in row:
-        values["tool_input_format"] = row["tool_input_format"]
+    for field in ("tool_input_format", "functional_status", "stream_difference"):
+        if field in row:
+            values[field] = row[field]
+    if clocks and not p.audit:
+        values["phases"] = [c.phases() for c in clocks]
     if (
         p.audit
         and p.case.stream

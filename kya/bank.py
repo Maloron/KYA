@@ -332,6 +332,11 @@ def _compare_one(ref, run, observations, series, window, conflict, cutoff, verif
         if "auth_mode" in ref and ref["auth_mode"] != run.get("auth_mode", (series or {}).get("auth_mode")):
             return dict(result, status="NO_COMPARABLE", fingerprint="NOT_COMPARABLE")
     fp = _fingerprints(ref.get("fingerprint"), series, window)
+    # A legacy Google control can itself carry a redirected ID, even for a Vertex candidate.
+    redirect = identity.possible_redirect(ref["model"], ref["model"], ref["platform"])
+    if fp == "MATCH" and redirect:
+        result["reference_redirect"] = redirect
+        fp = "AMBIGUOUS"
     if conflict and window:
         fp = "AMBIGUOUS"
     result["fingerprint"] = fp
@@ -412,7 +417,7 @@ def compare(data, reports, *, routes_verified=False, max_age_days=30):
         status = "NO_REFERENCE"
     else:
         status = next((k for k in ("REVIEW", "PARTIAL", "DIFF") if k in states), "NO_COMPARABLE")
-    return {
+    result = {
         "format": "kya.bank.comparison/1",
         "model": model,
         "api": api,
@@ -425,6 +430,9 @@ def compare(data, reports, *, routes_verified=False, max_age_days=30):
         "leaders": series["leaders"] if series else {},
         "results": results,
     }
+    if window and "possible_redirect" in window:
+        result["possible_redirect"] = window["possible_redirect"]
+    return result
 
 
 def describe(result):
@@ -457,6 +465,8 @@ def describe(result):
         "|---|---|---|---|---:|---:|---:|---|",
     ]
     notes = []
+    if redirect := result.get("possible_redirect"):
+        notes.append(f"- {identity._redirect_note(redirect)}")
     if result["leaders"]:
         notes.append(f"- Лидеры Dubias у проверяемого подключения — {_leaders(result['leaders'])}.")
     for row in result["results"]:
@@ -468,6 +478,8 @@ def describe(result):
         )
         if row["reference_leaders"]:
             notes.append(f"- Лидеры Dubias у {row['platform']} — {_leaders(row['reference_leaders'])}.")
+        if redirect := row.get("reference_redirect"):
+            notes.append(f"- Эталон {row['platform']} · {identity._redirect_note(redirect)}")
         for check in row["rows"]:
             if check["run"] == 1 and (
                 missing := check.get("reference_tool_input_formats", {}).get("missing")

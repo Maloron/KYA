@@ -40,6 +40,50 @@ def _subset(block, key, total):
     return value
 
 
+def _prompt_cache(details, total):
+    """Some compatible APIs report writes and repeat the same count under two keys."""
+
+    def counter(*names):
+        counts = {_subset(details, key, total) for key in names} - {None}
+        require(len(counts) <= 1, "usage_subset")
+        return next(iter(counts), None)
+
+    read = counter("cached_tokens", "cached_read_tokens")
+    write = counter("cache_write_tokens", "cached_write_tokens")
+    require((read or 0) + (write or 0) <= total, "usage_subset")
+    return read, write
+
+
+def _check_mirrors(block, out):
+    """Check contradictory spellings even if another native counter is missing."""
+
+    def limit(*keys):
+        values = {_count(block, key) for key in keys if key in block}
+        require(len(values) <= 1, "usage_total")
+        value = next(iter(values), 2**31 - 1)
+        require(value < 2**31, "invalid_token_count")
+        return value
+
+    prompt = limit("input_tokens", "prompt_tokens")
+    output = limit("output_tokens", "completion_tokens")
+    splits = [
+        _prompt_cache(block.get(key), prompt) for key in ("input_tokens_details", "prompt_tokens_details")
+    ]
+    cached = 0
+    for counts in zip(*splits):
+        values = set(counts) - {None}
+        require(len(values) <= 1, "usage_subset")
+        cached += sum(values)
+    require(cached <= prompt, "usage_subset")
+    other = "completion" if out == "output" else "output"
+    native = _subset(block.get(out + "_tokens_details"), "reasoning_tokens", output)
+    mirror = _subset(block.get(other + "_tokens_details"), "reasoning_tokens", output)
+    require(native is None or mirror is None or native == mirror, "usage_subset")
+    # Only a native count can explain a limit probe that spent its cap on reasoning.
+    require(mirror != output or native == output, "empty_output_usage")
+    return native
+
+
 def _check_usage(api, reply, cap):
     """Validate all generated tokens, returning the non-reasoning count when known."""
     require(isinstance(reply, dict) and reply.get("error") is None, "upstream_error")
@@ -76,12 +120,11 @@ def _check_usage(api, reply, cap):
         require(total == prompt + output + (tool or 0), "usage_total")
     else:
         inp, out = ("prompt", "completion") if api == "chat" else ("input", "output")
+        reasoning = _check_mirrors(block, out)
         prompt = _count(block, inp + "_tokens")
         output = _count(block, out + "_tokens")
         require(prompt > 0, "empty_input_usage")
         require(_count(block, "total_tokens") == prompt + output, "usage_total")
-        _subset(block.get(inp + "_tokens_details"), "cached_tokens", prompt)
-        reasoning = _subset(block.get(out + "_tokens_details"), "reasoning_tokens", output)
         if reasoning is not None:
             non_reasoning = output - reasoning
     require(output > 0, "empty_output_usage")

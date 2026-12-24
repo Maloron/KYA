@@ -1,5 +1,6 @@
-"""Identify a terminal provider error only after normal SSE decoding failed."""
+"""Diagnose already rejected SSE streams without changing the strict verdict."""
 
+import json
 import re
 
 from .stream import _chat, _chat_prelude, _events, _messages, _name, _require
@@ -218,6 +219,38 @@ def _responses_prefix(events):
         if identity is not None:
             _require(ids.setdefault(slot, identity) == identity)
             _require(owners.setdefault(identity, slot) == slot)
+
+
+def responses_encrypted_only(body, expected):
+    """Recheck a private copy for text probes only. Never return it for replay."""
+    from .native_stream import _responses
+
+    try:
+        frames = list(_events(body))
+        output = frames[-1]["response"]["output"]
+        changed = visible = False
+        for event in frames:
+            if event["type"] == "response.output_text.delta" and event.get("delta"):
+                visible = True
+            if event["type"] != "response.output_item.done":
+                continue
+            item = event["item"]
+            final = output[event["output_index"]]
+            snapshot = json.dumps(final, sort_keys=True)
+            if json.dumps(item, sort_keys=True) == snapshot:
+                continue
+            _require(item["type"] == "reasoning" and _name(item["id"]) == final["id"])
+            _require(_name(item["encrypted_content"]) != _name(final["encrypted_content"]))
+            # The normal parser must still verify IDs, summaries, deltas and completion.
+            item["encrypted_content"] = final["encrypted_content"]
+            _require(json.dumps(item, sort_keys=True) == snapshot)
+            changed = True
+        _require(changed and visible)
+        reply = _responses(frames, False)
+        (message,) = [item for item in reply["output"] if item["type"] == "message"]
+        return message["content"][0]["text"].strip() == expected
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError, OverflowError):
+        return False
 
 
 def failure_reason(api, body, *, allow_missing_input=False):

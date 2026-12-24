@@ -165,7 +165,7 @@ def _api(target, plan, adapter, meter, out, cases):
             "dispatch_cancelled" if meter.cancelled else blocked or _stop_reason(row["http"], row["reason"])
         )
         item = {key: row[key] for key in ("scenario", "status", "reason", "http")}
-        for key in ("stream_profile", "tool_input_format"):
+        for key in ("stream_profile", "tool_input_format", "functional_status", "stream_difference"):
             if key in row:
                 item[key] = row[key]
         item["calls"] = len(meter.times) - before

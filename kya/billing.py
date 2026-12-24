@@ -85,9 +85,16 @@ def price(tariff, usage):
     ):
         return _unknown("invalid_usage")
     # Claude reports uncached input separately. Missing cache counts can change the total.
-    # On the other APIs the prompt total already includes reads, with no separate writes.
+    # Compatible OpenAI APIs may split reads and writes out of the same input total.
+    # A reported write requires an explicit rate, even if it equals the input rate.
     if (
         (api == "messages" and (read is None or write is None))
+        or (
+            api in ("chat", "responses")
+            and write is None
+            and read != incoming
+            and rates.get("write", rates["input"]) != rates["input"]
+        )
         or (read is None and rates.get("read") != rates["input"])
         or (reasoning is None and rates.get("reasoning", rates["output"]) != rates["output"])
     ):

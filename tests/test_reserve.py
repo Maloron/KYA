@@ -17,6 +17,52 @@ ROOT = Path(__file__).resolve().parents[1]
 MIDNIGHT = 42 * 86400
 
 
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_legacy_price_is_checked_but_not_recommended_for_unknown_writes(api):
+    tariff = {"input": "2", "read": "1", "write": "3", "output": "4"}
+    p = SimpleNamespace(
+        target=SimpleNamespace(api=api),
+        case=SimpleNamespace(name="text.json", calls=1),
+        audit=SimpleNamespace(tariff=tariff),
+        tokens=32,
+        reserve=1000,
+    )
+    row = {
+        "stage": "single",
+        "success": True,
+        "http": 200,
+        "usage_status": "ok",
+        "input_tokens": 9,
+        "output_tokens": 4,
+        "read_tokens": 0,
+        "write_tokens": None,
+        "reasoning_tokens": 0,
+        "tool_tokens": 0,
+        "cost_status": "ok",
+        "expected_usd": "0.000034",
+    }
+    legacy = {
+        "tariff": tariff,
+        "attempts": 1,
+        "rows": [row],
+        "priced": 1,
+        "expected_usd": row["expected_usd"],
+        "reserve_overrun_micros": 0,
+    }
+    result = reserve.checked_observations(p, legacy, 1)
+    assert result[0]["cost_status"] == "unknown_split" and result[0]["expected_usd"] is None
+    assert row["cost_status"] == "ok"
+    with pytest.raises(ValueError):
+        reserve.checked_observations(p, dict(legacy, cache_write_accounting=True), 1)
+    row.update(write_tokens=6, expected_usd="0.00004")
+    current = dict(legacy, cache_write_accounting=True, expected_usd=row["expected_usd"])
+    assert reserve.checked_observations(p, current, 1) == [row]
+    del tariff["read"]
+    row.update(write_tokens=None, read_tokens=1, cost_status="missing_rate", expected_usd=None)
+    legacy.update(priced=0, expected_usd=None)
+    assert reserve.checked_observations(p, legacy, 1)[0]["cost_status"] == "unknown_split"
+
+
 @pytest.fixture
 def lab(tmp_path, monkeypatch, capsys):
     def forbidden(*args, **kwargs):
