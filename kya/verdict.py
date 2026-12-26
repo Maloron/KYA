@@ -28,6 +28,8 @@ _IDENTITY_INCONCLUSIVE = {
 
 
 _NON_BLOCKING_API_INCONCLUSIVE = {"missing_reasoning_evidence"}
+_SOFT_REJECTION_SCENARIOS = {"reject_limit.json"}
+_SOFT_REJECTION_REASONS = {"expected_rejection", "invalid_error", "unrelated_rejection"}
 
 
 def _dim(status: str, reason: str, details: dict | None = None) -> dict:
@@ -53,7 +55,15 @@ def assess_api(api_rows=None, *, trust_report=None) -> dict:
             return _dim(OK, "matched")
         return _dim(INCONCLUSIVE, "no_data")
 
-    failed = [r for r in rows if r.get("status") == "FAIL"]
+    def _is_soft_rejection(r):
+        return (
+            r.get("scenario") in _SOFT_REJECTION_SCENARIOS
+            and r.get("status") in ("FAIL", "INCONCLUSIVE")
+            and r.get("reason") in _SOFT_REJECTION_REASONS
+        )
+
+    soft_rejections = [r for r in rows if _is_soft_rejection(r)]
+    failed = [r for r in rows if r.get("status") == "FAIL" and not _is_soft_rejection(r)]
     if failed:
         first_reason = failed[0].get("reason") or "api_failed"
         return _dim(
@@ -73,6 +83,7 @@ def assess_api(api_rows=None, *, trust_report=None) -> dict:
         if (
             r.get("status") in ("INCONCLUSIVE", "INCOMPLETE")
             and r.get("reason") not in _NON_BLOCKING_API_INCONCLUSIVE
+            and not _is_soft_rejection(r)
         )
         or (r.get("status") == "SKIPPED" and r.get("reason") == "target_stopped")
     ]
@@ -85,6 +96,12 @@ def assess_api(api_rows=None, *, trust_report=None) -> dict:
             {"incomplete_scenarios": [r.get("scenario") for r in incomplete], "passed": len(passed)},
         )
     if not passed:
+        if soft_rejections:
+            return _dim(
+                WARNING,
+                f"reject_limit:{soft_rejections[0].get('reason')}",
+                {"warnings": [f"reject_limit:{r.get('reason')}" for r in soft_rejections], "passed": 0},
+            )
         if non_blocking:
             reasons = [r.get("reason") for r in non_blocking if r.get("reason")]
             return _dim(
@@ -102,6 +119,8 @@ def assess_api(api_rows=None, *, trust_report=None) -> dict:
             warnings.append("tool_input_missing")
         if r.get("stream_adjustments"):
             warnings.append("litellm_stream_adjustments")
+    for r in soft_rejections:
+        warnings.append(f"reject_limit:{r.get('reason')}")
     details = {"passed": len(passed)}
     if non_blocking:
         details["unconfirmed_reasoning"] = [r.get("scenario") for r in non_blocking]

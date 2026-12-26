@@ -1,5 +1,7 @@
 """Unit tests for Stage 1 Layer 6 unified 7-direction traffic-light verdict module."""
 
+import pytest
+
 from kya import verdict
 
 
@@ -141,3 +143,35 @@ def test_missing_reasoning_evidence_preserves_warnings_and_stays_inconclusive_al
     assert with_net_err["dimensions"]["api"]["status"] == verdict.INCONCLUSIVE
     assert with_net_err["dimensions"]["api"]["reason"] == "http_unavailable"
     assert with_net_err["overall"] == verdict.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(
+    "status,reason",
+    [
+        ("FAIL", "expected_rejection"),
+        ("FAIL", "invalid_error"),
+        ("INCONCLUSIVE", "unrelated_rejection"),
+    ],
+)
+def test_reject_limit_maps_to_warning_not_critical_or_grey(status, reason):
+    res = verdict.evaluate(
+        api_rows=[
+            {"scenario": "text.json", "status": "PASS"},
+            {"scenario": "tool.json", "status": "PASS"},
+            {"scenario": "reject_limit.json", "status": status, "reason": reason},
+        ],
+    )
+    assert res["dimensions"]["api"]["status"] == verdict.WARNING
+    assert res["dimensions"]["api"]["reason"] == f"reject_limit:{reason}"
+    assert res["overall"] == verdict.WARNING
+
+    # Real failure on another scenario still produces CRITICAL
+    real_fail = verdict.evaluate(
+        api_rows=[
+            {"scenario": "text.json", "status": "PASS"},
+            {"scenario": "tool.json", "status": "FAIL", "reason": "invalid_arguments"},
+            {"scenario": "reject_limit.json", "status": status, "reason": reason},
+        ],
+    )
+    assert real_fail["dimensions"]["api"]["status"] == verdict.CRITICAL
+    assert real_fail["overall"] == verdict.CRITICAL

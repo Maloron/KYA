@@ -207,3 +207,34 @@ def test_chat_text_sse_still_rejects_token_or_non_null_cost_conflicts_in_trailer
     with pytest.raises(ValueError):
         assemble_text("chat", MIME, body_bad_cost)
     assert extract("chat", body_bad_cost)["usage"] == []
+
+
+def test_gemini_sse_drops_trailing_empty_text_part_for_turn2_history():
+    call = {"functionCall": {"name": "lookup_order", "args": ARGS, "id": "call_1"}, "thoughtSignature": "sig"}
+    frames = [
+        {"responseId": "g1", "candidates": [{"content": {"role": "model", "parts": [call]}}]},
+        {"responseId": "g1", "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "STOP"}]},
+    ]
+    reply = assemble_native("gemini", MIME, _sse(frames))
+    assert reply["candidates"][0]["content"]["parts"] == [call]
+
+    # Empty text-only stream must still fail
+    empty_only = [
+        {"responseId": "g2", "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "STOP"}]},
+    ]
+    with pytest.raises(ValueError):
+        assemble_native("gemini", MIME, _sse(empty_only))
+
+
+def test_chat_text_and_tool_sse_allow_reasoning_signature():
+    from kya.textstream import assemble_text
+
+    events = [
+        {"id": "rq-1", "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_signature": "gAAA..."}, "finish_reason": None}]},
+        {"id": "rq-1", "choices": [{"index": 0, "delta": {"content": "KYA_OK"}, "finish_reason": None}]},
+        {"id": "rq-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+    assembled = assemble_text("chat", MIME, body)
+    assert assembled["choices"][0]["message"]["content"] == "KYA_OK"
+    assert assembled["_has_reasoning_fields"] is True

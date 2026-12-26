@@ -5,7 +5,7 @@ import json
 
 from .common import parse_json
 
-CHAT_REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
+CHAT_REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details", "reasoning_signature")
 _USAGE_BILLING_META_KEYS = ("cost", "cost_details")
 
 
@@ -99,9 +99,7 @@ def _chat_trailer(frame):
             "finish_reason",
             "function_call",
             "refusal",
-            "reasoning",
-            "reasoning_content",
-            "reasoning_details",
+            *CHAT_REASONING_FIELDS,
         }.intersection(frame)
     )
 

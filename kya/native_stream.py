@@ -199,6 +199,8 @@ def _gemini(events, parallel):
             else:
                 _require(part.keys() <= {"text", "thought", "thoughtSignature"})
                 _require(isinstance(part["text"], str) and isinstance(part.get("thought", False), bool))
+                if part == {"text": ""}:
+                    continue
             parts.append(part)
         if "finishReason" in candidate:
             _require(candidate["finishReason"] == "STOP")
