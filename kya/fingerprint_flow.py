@@ -25,22 +25,32 @@ def prepare(args, targets, budget):
 
 
 def run(data, detector, prompts, targets, sessions):
-    from .fingerprint_api import ask
+    from . import fingerprint_api
 
+    ask_fn = fingerprint_api.ask
     data["scores"] = []
     data["fingerprint_skipped"] = []
     for target in targets:
         client = sessions[target.name]
         tag = data["run"].get("route_tag", target.name) if target.name == "candidate" else target.name
-        if client.stopped:
+        if client.stopped or getattr(client, "transient_streak", 0) > 0:
             data["fingerprint_skipped"].append(tag)
             continue
+
+        def _ask(prompt, t=target, c=client):
+            diag = {}
+            if ask_fn is fingerprint_api._DEFAULT_ASK:
+                status, text = ask_fn(t, c.endpoint, c.key, prompt, c.cap, diagnostic=diag)
+            else:
+                status, text = ask_fn(t, c.endpoint, c.key, prompt, c.cap)
+            return status, text, diag.get("unscored_reason")
+
         row = series(
             detector,
             prompts,
             model=target.model,
             tag=tag,
-            ask=lambda prompt, t=target, c=client: ask(t, c.endpoint, c.key, prompt, c.cap),
+            ask=_ask,
         )
         data["calls"] += len(row["statuses"])
         data["scores"].append(row)
@@ -54,9 +64,15 @@ def series(detector, challenges, *, model, tag, ask):
         raise DetectorError("Нужны три задания Dubias.")
     samples, statuses = [], []
     for prompt in challenges:
-        status, text = ask(prompt)
+        reply = ask(prompt)
+        if len(reply) == 3:
+            status, text, unscored_reason = reply
+        else:
+            status, text = reply
+            unscored_reason = None
         statuses.append(status or None)
         if status != 200 or not text:
+            reason = unscored_reason or ("http_error" if status != 200 else "empty_visible_text")
             return {
                 "model": claimed,
                 "tag": tag,
@@ -64,6 +80,7 @@ def series(detector, challenges, *, model, tag, ask):
                 "used": 0,
                 "http": status or None,
                 "statuses": statuses,
+                "unscored_reason": reason,
             }
         samples.append(text)
     try:
@@ -76,6 +93,7 @@ def series(detector, challenges, *, model, tag, ask):
             "decision": "unscorable",
             "used": 0,
             "reason": "detector_error",
+            "unscored_reason": "detector_error",
             "statuses": statuses,
         }
     exported = {k: row[k] for k in ("model", "tag", "decision", "used")}
@@ -87,6 +105,8 @@ def series(detector, challenges, *, model, tag, ask):
             confidence=row["confidence"],
             confidenceScope="reference-closed-set" if row["confidence"] is not None else None,
         )
+    else:
+        exported["unscored_reason"] = row["decision"]
     return exported
 
 
@@ -99,7 +119,14 @@ def describe(data):
     for row in data.get("scores", ()):
         prefix = f"- {row['tag']} · "
         if row["decision"] != "scored":
-            lines.append(prefix + f"без оценки ({row['decision']}, запросов {len(row['statuses'])})")
+            detail = row.get("unscored_reason")
+            suffix = f", причина {detail}" if detail else ""
+            hint = ""
+            if detail in ("truncated_max_tokens", "empty_visible_text"):
+                hint = " · попробуйте увеличить --max-tokens"
+            lines.append(
+                prefix + f"без оценки ({row['decision']}{suffix}, запросов {len(row['statuses'])}){hint}"
+            )
             continue
         lines.append(
             prefix + f"заявлена {row['model']}, место {row['rank']}, лидер {row['top3'][0]['model']}"

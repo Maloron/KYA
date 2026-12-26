@@ -60,7 +60,7 @@ def _summary_event(event, item, parts, pending):
         _require(kind == "response.reasoning_summary_part.added")
 
 
-def _responses(events, parallel):
+def _responses(events, parallel, *, report=None):
     # The terminal snapshot is the history the client must replay, including reasoning.
     frames = list(events)
     last = frames.pop()
@@ -108,7 +108,15 @@ def _responses(events, parallel):
                 if item["type"] == "reasoning":
                     _require(snapshot.get("summary", []) in ([], item.get("summary")))
             else:
-                _require(snapshot == item)
+                if snapshot != item:
+                    _require(
+                        item["type"] == "reasoning"
+                        and isinstance(snapshot, dict)
+                        and {k: v for k, v in snapshot.items() if k != "encrypted_content"}
+                        == {k: v for k, v in item.items() if k != "encrypted_content"}
+                    )
+                    if report is not None:
+                        report["reasoning_encrypted_mismatch"] = True
                 closed.add(index)
             continue
         if item["type"] == "reasoning":
@@ -204,11 +212,15 @@ def _gemini(events, parallel):
     return reply
 
 
-def assemble_native(api: str, content_type: str, body: str, *, parallel: bool = False) -> dict:
+def assemble_native(
+    api: str, content_type: str, body: str, *, parallel: bool = False, report: dict | None = None
+) -> dict:
     """Assemble a complete captured SSE body without disclosing invalid payloads."""
     try:
         _require(api in ("responses", "gemini") and isinstance(body, str) and isinstance(content_type, str))
         _require(content_type.partition(";")[0].strip().lower() == "text/event-stream")
-        return (_responses if api == "responses" else _gemini)(_events(body), parallel)
+        if api == "responses":
+            return _responses(_events(body), parallel, report=report)
+        return _gemini(_events(body), parallel)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("Invalid or incomplete native stream") from None

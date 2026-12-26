@@ -327,6 +327,8 @@ def _check(target, case, transport, *, skip=None):
                     raise contract.Violation(failure_reason(target.api, raw)) from None
                 for note in notes:
                     row.setdefault("stream_adjustments", []).append({"turn": row["calls"], "kind": note})
+            if target.api == "responses":
+                return {"content_type": mime, "sse": raw, "_report": row}
             return {"content_type": mime, "sse": raw}
         parsed = parse_json(raw)
         contract.require(isinstance(parsed, dict) and "sse" not in parsed, "invalid_json_object")

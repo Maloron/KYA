@@ -27,13 +27,23 @@ def _route(row):
 class Service:
     """One local installation. Never accept a database path, clock or adapter from an HTTP client."""
 
-    def __init__(self, path, *, adapters=None, references=None, clock=time.time, timeout_sec=3600):
+    def __init__(
+        self,
+        path,
+        *,
+        adapters=None,
+        references=None,
+        clock=time.time,
+        timeout_sec=3600,
+        max_transient_failures=3,
+    ):
         if references is not None and not isinstance(references, service_trust.ReferenceBank):
             raise ValueError("invalid reference bank")
         self._references = references
         self.path = Path(path).resolve()
         self._clock = clock
         self.timeout = integer(timeout_sec, 1, 86400)
+        self.max_transient_failures = integer(max_transient_failures, 1, 10)
         self.mode = "simulation" if adapters is None else "adapter"
         self._adapters = {} if adapters is None else dict(adapters)
         if any(value is None for value in self._adapters.values()):
@@ -276,7 +286,12 @@ class Service:
                         if adapter is not None
                         else None
                     )
-                    result = service_checks.execute(parse_json(job["event"]), guard, capture=capture)
+                    result = service_checks.execute(
+                        parse_json(job["event"]),
+                        guard,
+                        capture=capture,
+                        max_transient_failures=self.max_transient_failures,
+                    )
                     job = self._finish(job, result, capture)
                 report["jobs"].append(store.public(job))
         return report
@@ -396,6 +411,10 @@ class _Guard:
         if isinstance(self.adapter, ProviderAdapter):
             kwargs["before_dispatch"] = self._check
         return self.adapter.send(*args, **kwargs)
+
+    @property
+    def last_unscored_reason(self):
+        return getattr(self.adapter, "last_unscored_reason", None)
 
     def ask(self, *args, **kwargs):
         self._check()

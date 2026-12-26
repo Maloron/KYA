@@ -2,7 +2,7 @@
 
 from . import baseline, catalog, core, dubias, reasoning
 from .baseline import _check
-from .live import FIXED
+from .live import FIXED, MAX_TRANSIENT_FAILURES, TRANSIENT_HTTP
 
 
 def validate_plan(report):
@@ -62,6 +62,7 @@ def validate_plan(report):
             _check(type(info["max_calls"]) is int and info["max_calls"] == sum(cases[k] for k in selected))
         budget += sum(cases[k] for k in selected)
         stopped = False
+        transient_streak = 0
         for row in report["rows"]:
             if row["target"] != side:
                 continue
@@ -74,9 +75,20 @@ def validate_plan(report):
             if row["scenario"] not in selected or stopped:
                 _check(row["status"] == "SKIPPED" and type(calls) is int and calls == 0 and codes == [])
                 continue
+            if transient_streak > 0 and row["status"] == "SKIPPED" and row.get("reason") == "target_stopped":
+                _check(type(calls) is int and calls == 0 and codes == [])
+                stopped = True
+                continue
             _check(calls > 0 and 0 <= calls - len(codes) <= 1 and all(c == 200 for c in codes[: calls - 1]))
-            stopped = len(codes) < calls or codes[-1] not in (200, 400, 422)
-        if stopped:
+            if len(codes) < calls or codes[-1] in TRANSIENT_HTTP:
+                transient_streak += 1
+                if transient_streak >= MAX_TRANSIENT_FAILURES:
+                    stopped = True
+            elif codes[-1] not in (200, 400, 422):
+                stopped = True
+            else:
+                transient_streak = 0
+        if stopped or transient_streak > 0:
             stops.add(side)
     _check(type(plan["max_calls"]) is int and plan["max_calls"] == budget)
     if fp is not None:

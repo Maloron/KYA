@@ -1,8 +1,14 @@
 """Reassemble one text-only Chat or Messages answer from a complete SSE body."""
 
-from .stream import _chat_trailer, _events, _messages, _name, _observe_reasoning, _require
-
-CHAT_REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
+from .stream import (
+    CHAT_REASONING_FIELDS,
+    _chat_trailer,
+    _events,
+    _messages,
+    _name,
+    _observe_reasoning,
+    _require,
+)
 
 
 def _chat(events):

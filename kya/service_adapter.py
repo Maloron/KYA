@@ -70,6 +70,7 @@ class ProviderAdapter:
         self._resolve = key_source
         self.timeout = integer(timeout_sec, 1, 300)
         self.detector = detector
+        self.last_unscored_reason = None
 
     def _key(self, target):
         if target != self.target:
@@ -106,7 +107,17 @@ class ProviderAdapter:
         )
 
     def ask(self, target, prompt, *, max_tokens, before_dispatch=None):
+        self.last_unscored_reason = None
         key = self._key(target)
         if before_dispatch is not None:
             before_dispatch()
-        return fingerprint_api.ask(target, self._endpoint, key, prompt, max_tokens, timeout=self.timeout)
+        diag = {}
+        ask_fn = fingerprint_api.ask
+        if ask_fn is fingerprint_api._DEFAULT_ASK:
+            result = ask_fn(
+                target, self._endpoint, key, prompt, max_tokens, timeout=self.timeout, diagnostic=diag
+            )
+        else:
+            result = ask_fn(target, self._endpoint, key, prompt, max_tokens, timeout=self.timeout)
+        self.last_unscored_reason = diag.get("unscored_reason")
+        return result

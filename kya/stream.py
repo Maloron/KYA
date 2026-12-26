@@ -5,6 +5,8 @@ import json
 
 from .common import parse_json
 
+CHAT_REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
+
 
 def _require(ok):
     if not ok:
@@ -302,7 +304,12 @@ def _chat(events, expected):
         _require(type(choice["index"]) is int and choice["index"] == 0)
         delta = choice["delta"]
         _require(delta.get("role", "assistant") == "assistant")
-        _require(all(k in ("role", "content", "tool_calls") or v is None for k, v in delta.items()))
+        _require(
+            all(
+                k in ("role", "content", "tool_calls", *CHAT_REASONING_FIELDS) or v is None
+                for k, v in delta.items()
+            )
+        )
         if delta.get("content") is not None:
             text.append(delta["content"])
         calls = delta.get("tool_calls")

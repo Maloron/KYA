@@ -293,7 +293,9 @@ def decode(api, reply, *, tool, parallel=False):
         if api in ("responses", "gemini"):
             from .native_stream import assemble_native
 
-            return assemble_native(api, reply["content_type"], body, parallel=parallel)
+            return assemble_native(
+                api, reply["content_type"], body, parallel=parallel, report=reply.get("_report")
+            )
         return assemble(api, reply["content_type"], body, parallel=parallel)
 
     try:

@@ -13,7 +13,7 @@ MIN_STABLE = 6
 MIN_DROP = 2
 
 
-def scenario(name, marks=None):
+def scenario(name, marks=None, *, format_warnings=None):
     """A wrong answer is graded. A broken response stops the series as an API failure."""
 
     def check(api, model, send):
@@ -22,7 +22,10 @@ def scenario(name, marks=None):
             text = contract.final_text(api, contract.decode(api, raw, tool=False))
             text.encode("utf-8")  # Unpaired JSON surrogates invalidate the reply, not the skill.
             if marks is not None:
-                marks[task.id] = task.accepts(text)
+                graded = task.grade(text)
+                marks[task.id] = graded["ok"]
+                if format_warnings is not None and graded["format_warning"]:
+                    format_warnings[task.id] = graded["match"]
 
     return core.Scenario(name, len(TASKS), check, stream=name.endswith(".sse"))
 
@@ -35,10 +38,10 @@ def simulated(request):
     return core.Reply(200, "application/json", json.dumps(result))
 
 
-def score(marks):
+def score(marks, *, format_warnings=None):
     correct = sum(marks.values())
     complete = len(marks) == len(TASKS)
-    return {
+    result = {
         "version": VERSION,
         "complete": complete,
         "graded": len(marks),
@@ -47,6 +50,9 @@ def score(marks):
         "accuracy_pct": 100 * correct / len(TASKS) if complete else None,
         "tasks": marks,
     }
+    if format_warnings:
+        result["format_warnings"] = dict(format_warnings)
+    return result
 
 
 def install(db):

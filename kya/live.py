@@ -61,6 +61,12 @@ def register(sub):
     p.add_argument("--fingerprint-only", action="store_true", help="Только Dubias, без сценариев API")
     p.add_argument("--max-calls", type=int, default=1, help="Предел запросов на весь запуск")
     p.add_argument("--max-tokens", type=int, default=2048, help="Лимит обычного ответа, от 1 до 8192")
+    p.add_argument(
+        "--max-transient-failures",
+        type=int,
+        default=MAX_TRANSIENT_FAILURES,
+        help="Число временных сетевых сбоев (408/502/503/504/таймаут) подряд до остановки цели",
+    )
     p.add_argument("--send", action="store_true", help="Выполнить план. Возможны списания")
     p.add_argument("--out", type=Path, help="Новый файл Markdown или JSON")
     p.add_argument("--json", action="store_true", help="Вывести JSON вместо Markdown")
@@ -182,11 +188,17 @@ def _post(req, endpoint, key, cap, *, timing=None, timeout=90):
         conn.close()
 
 
-class _Session:
-    """Stop one target on access, service or connection failure. Never retry automatically."""
+TRANSIENT_HTTP = (408, 502, 503, 504)
+MAX_TRANSIENT_FAILURES = 3
 
-    def __init__(self, endpoint, key, cap):
+
+class _Session:
+    """Stop one target on fatal errors or repeated transient network failures. Never retry automatically."""
+
+    def __init__(self, endpoint, key, cap, *, max_transient_failures=1):
         self.endpoint, self.key, self.cap = endpoint, key, cap
+        self.max_transient = max_transient_failures
+        self.transient_streak = 0
         self.stopped = False
         self.skipped = set()
 
@@ -194,9 +206,21 @@ class _Session:
         if self.stopped:
             self.skipped.add(req.scenario)
             raise RuntimeError("stopped")
-        self.stopped = True
-        reply = _post(req, self.endpoint, self.key, self.cap)
-        self.stopped = not (reply.status == 200 or reply.status in (400, 422))
+        try:
+            reply = _post(req, self.endpoint, self.key, self.cap)
+        except Exception:
+            self.transient_streak += 1
+            if self.transient_streak >= self.max_transient:
+                self.stopped = True
+            raise
+        if reply.status in (200, 400, 422):
+            self.transient_streak = 0
+        elif reply.status in TRANSIENT_HTTP:
+            self.transient_streak += 1
+            if self.transient_streak >= self.max_transient:
+                self.stopped = True
+        else:
+            self.stopped = True
         return reply
 
 
@@ -216,6 +240,8 @@ def _prepare(args):
         raise SettingsError("Для параметров шлюза и сравнения нужен --base-url.")
     if not 1 <= args.max_tokens <= 8192 or args.max_calls < 1:
         raise SettingsError("Проверьте --max-calls и --max-tokens.")
+    if not 1 <= getattr(args, "max_transient_failures", MAX_TRANSIENT_FAILURES) <= 10:
+        raise SettingsError("Проверьте --max-transient-failures (от 1 до 10).")
     if args.profile:
         cases = extended.profile(args.profile)
     else:
@@ -267,7 +293,10 @@ def _sessions(args, endpoints, budget):
         if name == "candidate" and "reference" in sessions and sessions["reference"].key == key:
             raise SettingsError("Используйте разные ключи для шлюза и эталона.")
         observations = {kind: hosting.Observations() for kind in ("api", "fingerprint")}
-        sessions[name] = _Session(replace(ep, observations=observations), key, args.max_tokens)
+        limit = getattr(args, "max_transient_failures", MAX_TRANSIENT_FAILURES)
+        sessions[name] = _Session(
+            replace(ep, observations=observations), key, args.max_tokens, max_transient_failures=limit
+        )
     return sessions
 
 
@@ -366,6 +395,10 @@ def _markdown(data):
         lines.append("| " + " | ".join(x or "—" for x in cells) + " |")
         if form := row.get("tool_input_format"):
             lines.append(f"| | {core.TOOL_INPUT_FORMAT[form]} | | | | | |")
+        if row.get("reasoning_encrypted_mismatch"):
+            lines.append(
+                "| | Предупреждение — расхождение служебного поля `encrypted_content` в блоке `reasoning` | | | | | |"
+            )
         for note in row.get("stream_adjustments", []):
             lines.append(f"| | Ход {note['turn']} | | | | {note['kind']} | |")
     hints = [row for row in data["rows"] if row.get("hint")]

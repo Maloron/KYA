@@ -38,8 +38,41 @@ def _creation(block):
     return total, long or 0
 
 
-def _check_mirrors(block):
+def _is_zero_mirror(api, block):
+    """Detect gateways that mirror the alternate OpenAI dialect with zeroed counters."""
+    native_in, native_out = (
+        ("prompt_tokens", "completion_tokens") if api == "chat" else ("input_tokens", "output_tokens")
+    )
+    mirror_in, mirror_out = (
+        ("input_tokens", "output_tokens") if api == "chat" else ("prompt_tokens", "completion_tokens")
+    )
+    if native_in not in block or native_out not in block:
+        return False
+    if mirror_in not in block and mirror_out not in block:
+        return False
+    n_in = usage._count(block, native_in)
+    n_out = usage._count(block, native_out)
+    if n_in <= 0 or n_out <= 0:
+        return False
+    present = False
+    for m_key, detail in ((mirror_in, "cached_tokens"), (mirror_out, "reasoning_tokens")):
+        if m_key in block:
+            if usage._count(block, m_key) != 0:
+                return False
+            present = True
+        sub = block.get(m_key + "_details")
+        if sub is not None:
+            if not isinstance(sub, dict):
+                return False
+            if usage._count(sub, detail, optional=True) not in (None, 0):
+                return False
+    return present
+
+
+def _check_mirrors(api, block):
     """A second OpenAI spelling can contradict but never replace a native field."""
+    if _is_zero_mirror(api, block):
+        return "mirror_zero_usage"
     for chat, responses, detail in (
         ("prompt_tokens", "input_tokens", "cached_tokens"),
         ("completion_tokens", "output_tokens", "reasoning_tokens"),
@@ -52,6 +85,7 @@ def _check_mirrors(block):
         require(len(parts - {None}) <= 1, "usage_subset")
         if detail == "reasoning_tokens" and totals:
             require(limit not in parts, "empty_output_usage")
+    return None
 
 
 def _normalize(api, reply, cap):
@@ -62,13 +96,14 @@ def _normalize(api, reply, cap):
         raise Inconclusive("missing_usage")
     require(isinstance(block, dict), "invalid_usage")
     write, long, tool = None, 0, 0
+    warning = None
     if api == "messages":
         write, long = _creation(block)
         if write is not None and "cache_creation_input_tokens" not in block:
             # An all-cache input may be represented only by the two TTL buckets.
             reply = {"usage": dict(block, cache_creation_input_tokens=write)}
     elif api in ("chat", "responses"):
-        _check_mirrors(block)
+        warning = _check_mirrors(api, block)
     # Share the same native type, subtotal, cap and visible-output checks as usage.json.
     visible = usage._check_usage(api, reply, cap)
     require(visible != 0, "empty_output_usage")
@@ -92,7 +127,7 @@ def _normalize(api, reply, cap):
     # Gemini validates total = prompt + candidates + thoughts + tools, so an
     # omitted thoughts counter on a consistent result establishes zero.
     reasoning = None if visible is None else output - visible
-    return {
+    result = {
         "usage_status": "ok",
         "input_tokens": prompt,
         "output_tokens": output,
@@ -102,6 +137,9 @@ def _normalize(api, reply, cap):
         "reasoning_tokens": reasoning,
         "tool_tokens": tool,
     }
+    if warning:
+        result["usage_warning"] = warning
+    return result
 
 
 def normalize(api, reply, cap, *, reasoning_seen=False):

@@ -3,7 +3,7 @@
 from copy import copy
 from time import perf_counter_ns
 
-from . import billing, cadence_run, core, demo, dubias, fingerprint_flow, identity, quality
+from . import billing, cadence_run, core, demo, dubias, fingerprint_api, fingerprint_flow, identity, quality
 from .common import parse_json
 from .fingerprint import Detector
 from .stream_errors import _reason, json_failure_reason
@@ -129,15 +129,20 @@ def _json_stop(request, reply):
         return None
 
 
-def _api(target, plan, adapter, meter, out, cases):
+_TRANSIENT_REASONS = {"transport_error", "unavailable"}
+
+
+def _api(target, plan, adapter, meter, out, cases, *, max_transient_failures=1):
     grading = plan["kind"] == "quality"
-    marks = {}
+    marks, format_warnings = {}, {}
     rows = out["rows"] = []
     cap = plan.get("max_tokens", 256 if plan["kind"] in ("quality", "daily") else 2048)
     blocked = None
+    json_stop = None
+    transient_streak = 0
 
     def send(request):
-        nonlocal blocked
+        nonlocal json_stop
         if adapter is None:
             return meter.call(quality.simulated if grading else demo.transport, request)
         reply = meter.call(adapter.send, request, max_tokens=cap)
@@ -148,32 +153,47 @@ def _api(target, plan, adapter, meter, out, cases):
             ttft = getattr(reply, "ttft_ms", None)
             if type(ttft) in (float, int) and 0 <= ttft <= meter.times[-1]["elapsed_ms"]:
                 meter.times[-1]["ttft_ms"] = ttft
-        blocked = _json_stop(request, reply)
+        json_stop = _json_stop(request, reply)
         return reply
 
     for name in plan["cases"]:
         if blocked:
             rows.append({"scenario": name, "status": "SKIPPED", "calls": 0})
             continue
-        case = quality.scenario(name, marks) if grading else cases[name]
+        json_stop = None
+        case = quality.scenario(name, marks, format_warnings=format_warnings) if grading else cases[name]
         before = len(meter.times)
         result = core.run_suite(
             [target], {target.name: send}, scenarios=[case], max_calls=plan["calls"] - before
         )
         row = result["rows"][0]
-        blocked = (
-            "dispatch_cancelled" if meter.cancelled else blocked or _stop_reason(row["http"], row["reason"])
+        stop_reason = (
+            "dispatch_cancelled" if meter.cancelled else json_stop or _stop_reason(row["http"], row["reason"])
         )
         item = {key: row[key] for key in ("scenario", "status", "reason", "http")}
-        for key in ("stream_profile", "tool_input_format"):
+        for key in (
+            "stream_profile",
+            "tool_input_format",
+            "stream_adjustments",
+            "content_type",
+            "reasoning_encrypted_mismatch",
+        ):
             if key in row:
                 item[key] = row[key]
         item["calls"] = len(meter.times) - before
-        if blocked:
-            item.update(status="INCOMPLETE", reason=blocked)
+        if stop_reason:
+            item.update(status="INCOMPLETE", reason=stop_reason)
+            if stop_reason in _TRANSIENT_REASONS and not meter.cancelled:
+                transient_streak += 1
+                if transient_streak >= max_transient_failures:
+                    blocked = stop_reason
+            else:
+                blocked = stop_reason
+        else:
+            transient_streak = 0
         rows.append(item)
     if grading:
-        out["score"] = quality.score(marks)
+        out["score"] = quality.score(marks, format_warnings=format_warnings)
     out["status"] = _status([row["status"] for row in rows])
     return blocked
 
@@ -224,6 +244,9 @@ def _fingerprint(target, plan, adapter, meter, out, capture):
             or not isinstance(text, str)
         ):
             raise ValueError
+        reason = None if synthetic else getattr(adapter, "last_unscored_reason", None)
+        if reason in fingerprint_api.UNSCORED_REASONS:
+            return status, text, reason
         return status, text
 
     for _ in range(plan["runs"]):
@@ -236,6 +259,8 @@ def _fingerprint(target, plan, adapter, meter, out, capture):
         if row["tag"] != target.name or row["model"] != detector.bank_model(target.model):
             raise ValueError
         item = {"http": raw["statuses"], "decision": "simulated" if synthetic else row["decision"]}
+        if not synthetic and raw.get("unscored_reason"):
+            item["unscored_reason"] = raw["unscored_reason"]
         if row["decision"] != "scored":
             out["series"].append(item)
             out.update(status="INCOMPLETE", reason=_stop_reason(raw["statuses"]) or "unscored")
@@ -266,7 +291,7 @@ def _fingerprint(target, plan, adapter, meter, out, capture):
             )
 
 
-def execute(event, adapter=None, *, capture=None):
+def execute(event, adapter=None, *, capture=None, max_transient_failures=1):
     """Run one cadence_run.tasks() entry. PASS concerns execution, never authenticity.
 
     A trusted host supplies send(request, *, max_tokens) -> core.Reply, with optional
@@ -298,7 +323,9 @@ def execute(event, adapter=None, *, capture=None):
             elif not blocked and plan["kind"] == "dubias":
                 _fingerprint(target, plan, adapter, meter, out, capture)
             elif not blocked:
-                blocked = _api(target, plan, adapter, meter, out, cases)
+                blocked = _api(
+                    target, plan, adapter, meter, out, cases, max_transient_failures=max_transient_failures
+                )
                 if capture and plan["kind"] == "api":
                     capture.record_api(plan, out)
         except DispatchCancelled:
