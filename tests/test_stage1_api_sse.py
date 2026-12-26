@@ -154,3 +154,56 @@ def test_live_session_stops_immediately_on_fatal_access_or_quota(monkeypatch, co
     monkeypatch.setattr(live, "_post", lambda *a, **kw: core.Reply(code, "application/json", b"{}"))
     assert session(core.Request(target, "s1", 1, False, {})).status == code
     assert session.stopped is True
+
+
+def test_chat_text_sse_allows_cost_populated_in_final_usage_trailer():
+    from kya.stream_usage import extract
+    from kya.textstream import assemble_text
+
+    base_usage = {
+        "prompt_tokens": 22,
+        "completion_tokens": 22,
+        "total_tokens": 44,
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 16},
+    }
+    for first_usage in ({**base_usage, "cost": None}, dict(base_usage)):
+        events = [
+            {"id": "chat-cost", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "KYA_OK"}, "finish_reason": None}]},
+            {"id": "chat-cost", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": first_usage},
+            {"id": "chat-cost", "choices": [], "usage": {**base_usage, "cost": 8.712e-05}},
+        ]
+        body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+        assembled = assemble_text("chat", MIME, body)
+        assert assembled["choices"][0]["message"]["content"] == "KYA_OK"
+        assert assembled["usage"]["cost"] == 8.712e-05
+        extracted = extract("chat", body)
+        assert extracted["usage"]["total_tokens"] == 44 and extracted["usage"]["cost"] == 8.712e-05
+
+
+def test_chat_text_sse_still_rejects_token_or_non_null_cost_conflicts_in_trailer():
+    from kya.stream_usage import extract
+    from kya.textstream import assemble_text
+
+    base_usage = {"prompt_tokens": 22, "completion_tokens": 22, "total_tokens": 44}
+    # Token count mismatch must still fail
+    events_bad_tokens = [
+        {"id": "chat-bad", "choices": [{"index": 0, "delta": {"content": "KYA_OK"}, "finish_reason": None}]},
+        {"id": "chat-bad", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": base_usage},
+        {"id": "chat-bad", "choices": [], "usage": {**base_usage, "completion_tokens": 23, "total_tokens": 45}},
+    ]
+    body_bad_tokens = "".join(f"data: {json.dumps(e)}\n\n" for e in events_bad_tokens) + "data: [DONE]\n\n"
+    with pytest.raises(ValueError):
+        assemble_text("chat", MIME, body_bad_tokens)
+    assert extract("chat", body_bad_tokens)["usage"] == []
+
+    # Conflicting non-null cost must still fail
+    events_bad_cost = [
+        {"id": "chat-bad2", "choices": [{"index": 0, "delta": {"content": "KYA_OK"}, "finish_reason": None}]},
+        {"id": "chat-bad2", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {**base_usage, "cost": 0.001}},
+        {"id": "chat-bad2", "choices": [], "usage": {**base_usage, "cost": 0.002}},
+    ]
+    body_bad_cost = "".join(f"data: {json.dumps(e)}\n\n" for e in events_bad_cost) + "data: [DONE]\n\n"
+    with pytest.raises(ValueError):
+        assemble_text("chat", MIME, body_bad_cost)
+    assert extract("chat", body_bad_cost)["usage"] == []

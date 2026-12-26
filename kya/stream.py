@@ -6,6 +6,23 @@ import json
 from .common import parse_json
 
 CHAT_REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
+_USAGE_BILLING_META_KEYS = ("cost", "cost_details")
+
+
+def _same_final_usage(first, second):
+    """Allow gateways to populate null/omitted billing metadata (like cost) in the final trailer."""
+    if first == second:
+        return True
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    if {k: v for k, v in first.items() if k not in _USAGE_BILLING_META_KEYS} != {
+        k: v for k, v in second.items() if k not in _USAGE_BILLING_META_KEYS
+    }:
+        return False
+    for key in _USAGE_BILLING_META_KEYS:
+        if first.get(key) != second.get(key) and first.get(key) is not None:
+            return False
+    return True
 
 
 def _require(ok):

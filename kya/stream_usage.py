@@ -1,7 +1,7 @@
 """Extract billing evidence from an already validated, normalized text SSE body."""
 
 from .meter import _MAX
-from .stream import _events, _merge_message_usage, _require
+from .stream import _events, _merge_message_usage, _require, _same_final_usage
 from .usage import _count, _subset
 
 
@@ -180,7 +180,7 @@ def extract(api: str, raw: str) -> dict:
         try:
             _observe(api, block, seen, final)
             if final:
-                _require(terminal is None or terminal == block)
+                _require(terminal is None or _same_final_usage(terminal, block))
                 terminal = _message_usage(start, block) if api == "messages" else block
             elif api == "messages":
                 start = block

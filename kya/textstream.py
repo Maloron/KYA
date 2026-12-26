@@ -8,6 +8,7 @@ from .stream import (
     _name,
     _observe_reasoning,
     _require,
+    _same_final_usage,
 )
 
 
@@ -30,7 +31,7 @@ def _chat(events):
         positive = _observe_reasoning(positive, details.get("reasoning_tokens"))
         if finished:
             _require(not trailer and _chat_trailer(obj))
-            _require(usage is None or usage == obj["usage"])
+            _require(usage is None or _same_final_usage(usage, obj["usage"]))
             usage, trailer = obj["usage"], True
             continue
         (choice,) = obj["choices"]
