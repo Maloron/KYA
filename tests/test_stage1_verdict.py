@@ -247,6 +247,7 @@ def test_capabilities_summary_and_reference_vs_reverse_proxy_diff():
         {"scenario": "tool.sse", "status": "PASS"},
         {"scenario": "limit.json", "status": "PASS"},
         {"scenario": "parallel.json", "status": "PASS"},
+        {"scenario": "refs.json", "status": "FAIL", "reason": "http_status"},
         {"scenario": "reject_limit.json", "status": "FAIL", "reason": "expected_rejection"},
     ]
     cand_rows = [
@@ -256,7 +257,8 @@ def test_capabilities_summary_and_reference_vs_reverse_proxy_diff():
         {"scenario": "tool.sse", "status": "FAIL", "reason": "http_status"},
         {"scenario": "limit.json", "status": "FAIL", "reason": "limit_not_observed"},
         {"scenario": "parallel.json", "status": "INCONCLUSIVE", "reason": "http_unavailable"},
-        {"scenario": "reject_limit.json", "status": "FAIL", "reason": "expected_rejection"},
+        {"scenario": "refs.json", "status": "FAIL", "reason": "http_status"},
+        {"scenario": "reject_limit.json", "status": "PASS"},
     ]
     diff = verdict.compare_capabilities(ref_rows, cand_rows)
     assert diff["both_supported"] == ["streaming", "text"]
@@ -265,7 +267,8 @@ def test_capabilities_summary_and_reference_vs_reverse_proxy_diff():
         "tools": ["http_status"],
     }
     assert diff["inconclusive_vs_reference"] == {"parallel_tools": ["http_unavailable"]}
-    assert "reject_invalid_limit" in diff["reference_only_issues"]
+    assert diff["both_unsupported"] == {"schema_refs": ["http_status"]}
+    assert diff["reference_only_issues"] == {"reject_invalid_limit": ["expected_rejection"]}
     assert "tools" in diff["summary_line"] and "max_tokens_limit" in diff["summary_line"]
 
 

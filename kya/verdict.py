@@ -437,6 +437,7 @@ def compare_capabilities(reference_rows, candidate_rows) -> dict:
     missing_vs_reference = {}
     inconclusive_vs_reference = {}
     both_supported = []
+    both_unsupported = {}
     reference_only_issues = {}
 
     for cap in sorted(set(ref_caps) | set(cand_caps)):
@@ -450,6 +451,8 @@ def compare_capabilities(reference_rows, candidate_rows) -> dict:
             missing_vs_reference[cap] = list(c_info["reasons"])
         elif r_st == "supported" and c_st == "inconclusive":
             inconclusive_vs_reference[cap] = list(c_info["reasons"])
+        elif r_st == "unsupported" and c_st == "unsupported":
+            both_unsupported[cap] = sorted(set(r_info["reasons"]) | set(c_info["reasons"]))
         elif r_st == "unsupported":
             reference_only_issues[cap] = list(r_info["reasons"])
 
@@ -463,6 +466,7 @@ def compare_capabilities(reference_rows, candidate_rows) -> dict:
         "missing_vs_reference": missing_vs_reference,
         "inconclusive_vs_reference": inconclusive_vs_reference,
         "both_supported": both_supported,
+        "both_unsupported": both_unsupported,
         "reference_only_issues": reference_only_issues,
         "reference": ref,
         "candidate": cand,
