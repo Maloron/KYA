@@ -4,6 +4,7 @@ from .common import label
 from .fingerprint import Detector, DetectorError
 
 SAMPLES = 3
+DEFAULT_DUBIAS_MAX_TOKENS = 6144
 
 
 def prepare(args, targets, budget):

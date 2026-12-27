@@ -31,6 +31,34 @@ _NON_BLOCKING_API_INCONCLUSIVE = {"missing_reasoning_evidence"}
 _SOFT_REJECTION_SCENARIOS = {"reject_limit.json"}
 _SOFT_REJECTION_REASONS = {"expected_rejection", "invalid_error", "unrelated_rejection"}
 
+DEFAULT_MAX_BASE_OVERHEAD = 100
+DEFAULT_OR_DEGRADATION_PCT = 70.0
+DEFAULT_OR_MIN_DELTA_MS = 500.0
+DEFAULT_OR_MIN_SAMPLES = 3
+
+CAPABILITY_GROUPS = {
+    "text": ("text.json",),
+    "streaming": ("text.sse",),
+    "tools": ("tool.json", "tool.sse"),
+    "tool_choice_none": ("no_tool.json", "no_tool.sse"),
+    "tool_choice_auto": ("auto.json",),
+    "tool_choice_required": ("required.json",),
+    "parallel_tools": ("parallel.json", "parallel.sse"),
+    "structured_output": ("structured.json", "structured.sse"),
+    "schema_refs": ("refs.json", "refs.sse"),
+    "usage_accounting": ("usage.json",),
+    "max_tokens_limit": ("limit.json",),
+    "reject_invalid_limit": ("reject_limit.json",),
+    "reasoning": ("reasoning.json", "reasoning.sse"),
+    "reasoning_off": ("reasoning_off.json", "reasoning_off.sse"),
+    "image": ("image.json", "image.sse"),
+    "pdf": ("pdf.json", "pdf.sse"),
+    "dialogue": ("dialogue.json", "dialogue.sse"),
+}
+_SCENARIO_TO_CAPABILITY = {
+    scenario: cap for cap, scenarios in CAPABILITY_GROUPS.items() for scenario in scenarios
+}
+
 
 def _dim(status: str, reason: str, details: dict | None = None) -> dict:
     return {"status": status, "reason": reason, "details": details or {}}
@@ -163,14 +191,16 @@ def assess_quality(quality_data=None, *, trust_report=None) -> dict:
             return _dim(INCONCLUSIVE, "incomplete", {"graded": data.get("graded"), "missing": data.get("missing")})
         if data.get("correct", 0) < data.get("graded", 0):
             return _dim(WARNING, "quality_errors", {"correct": data["correct"], "graded": data["graded"]})
+        details = {"correct": data["correct"], "graded": data["graded"]}
         if format_warnings:
-            return _dim(WARNING, "format_warning", {"format_warnings": dict(format_warnings)})
-        return _dim(OK, "ok", {"correct": data["correct"], "graded": data["graded"]})
+            details["format_warnings"] = dict(format_warnings)
+        return _dim(OK, "ok", details)
 
     if status in ("STABLE", "CLEAR") or signal == "clear":
+        details = {"correct": data.get("correct"), "graded": data.get("graded")}
         if format_warnings:
-            return _dim(WARNING, "format_warning", {"format_warnings": dict(format_warnings)})
-        return _dim(OK, "stable", {"correct": data.get("correct"), "graded": data.get("graded")})
+            details["format_warnings"] = dict(format_warnings)
+        return _dim(OK, "stable", details)
 
     return _dim(INCONCLUSIVE, "no_quality_history")
 
@@ -236,11 +266,57 @@ def assess_uptime(monitor_data=None) -> dict:
 
 
 def assess_latency(monitor_data=None) -> dict:
-    """Evaluate Layer 4 Latency state into OK / WARNING / CRITICAL / INCONCLUSIVE."""
+    """Evaluate Layer 4 Latency state (including optional OpenRouter benchmark comparison)."""
     if not monitor_data:
         return _dim(INCONCLUSIVE, "no_data")
     if monitor_data.get("sla_breach"):
         return _dim(CRITICAL, "sla_breach", {"state": monitor_data.get("state")})
+
+    # Optional external OpenRouter benchmark check (>70% degradation + absolute floor -> WARNING + notify).
+    or_ttft = monitor_data.get("or_ttft_p50_ms")
+    or_tps = monitor_data.get("or_throughput_p50")
+    if or_ttft is not None or or_tps is not None:
+        sample_count = monitor_data.get("sample_count")
+        min_samples = monitor_data.get("min_or_samples", DEFAULT_OR_MIN_SAMPLES)
+        if sample_count is not None and sample_count < min_samples and not monitor_data.get("has_manual_limit"):
+            return _dim(INCONCLUSIVE, "low_samples", {"sample_count": sample_count, "required": min_samples})
+        pct_limit = float(monitor_data.get("degradation_pct", DEFAULT_OR_DEGRADATION_PCT))
+        ratio = 1.0 + pct_limit / 100.0
+        min_delta_ms = float(monitor_data.get("min_delta_ms", DEFAULT_OR_MIN_DELTA_MS))
+
+        our_ttft = monitor_data.get("our_ttft_p50_ms")
+        our_tps = monitor_data.get("our_eff_tps_p50")
+        details = {"sample_count": sample_count}
+        ttft_degraded = False
+        tps_degraded = False
+
+        if type(our_ttft) in (int, float) and type(or_ttft) in (int, float) and or_ttft > 0:
+            ttft_pct = round((our_ttft - or_ttft) / or_ttft * 100.0, 1)
+            details.update(
+                our_ttft_p50_ms=our_ttft,
+                or_ttft_p50_ms=or_ttft,
+                ttft_degradation_pct=ttft_pct,
+            )
+            if our_ttft > or_ttft * ratio and (our_ttft - or_ttft) >= min_delta_ms:
+                ttft_degraded = True
+
+        if type(our_tps) in (int, float) and type(or_tps) in (int, float) and our_tps > 0 and or_tps > 0:
+            # Time increase >70% corresponds to throughput dropping below or_tps / 1.7.
+            time_increase_pct = round((or_tps / our_tps - 1.0) * 100.0, 1)
+            details.update(
+                our_eff_tps_p50=our_tps,
+                or_throughput_p50=or_tps,
+                throughput_time_increase_pct=time_increase_pct,
+            )
+            if our_tps < or_tps / ratio:
+                tps_degraded = True
+
+        if ttft_degraded or tps_degraded:
+            details["notify"] = True
+            return _dim(WARNING, "latency_degraded_vs_or", details)
+        if "our_ttft_p50_ms" in details or "our_eff_tps_p50" in details:
+            return _dim(OK, "ok_vs_or", details)
+
     state = monitor_data.get("state") or monitor_data.get("status")
     if state in _LATENCY_SLOW:
         return _dim(WARNING, state)
@@ -267,7 +343,7 @@ def assess_cache(cache_data=None) -> dict:
     return _dim(INCONCLUSIVE, "no_data")
 
 
-def assess_tokens(tokens_data=None) -> dict:
+def assess_tokens(tokens_data=None, *, max_base_overhead: int = DEFAULT_MAX_BASE_OVERHEAD) -> dict:
     """Evaluate Layer 4 Token usage into OK / WARNING / CRITICAL / INCONCLUSIVE."""
     if not tokens_data:
         return _dim(INCONCLUSIVE, "no_data")
@@ -275,25 +351,123 @@ def assess_tokens(tokens_data=None) -> dict:
     usage_warning = tokens_data.get("usage_warning")
     signals = {tokens_data.get("input_signal"), tokens_data.get("output_signal")}
 
+    base_overhead = tokens_data.get("base_overhead")
+    if base_overhead is None:
+        rep_short = tokens_data.get("reported_short")
+        loc_short = tokens_data.get("local_short")
+        if type(rep_short) is int and type(loc_short) is int:
+            base_overhead = rep_short - loc_short
+    limit = tokens_data.get("max_base_overhead", max_base_overhead)
+    extra = {"base_overhead": base_overhead} if base_overhead is not None else {}
+
     if "suspected_excess" in signals:
-        return _dim(CRITICAL, "suspected_excess")
+        return _dim(CRITICAL, "suspected_excess", extra)
     if usage_status == "invalid":
-        return _dim(CRITICAL, "invalid_usage")
+        return _dim(CRITICAL, "invalid_usage", extra)
     if "isolated" in signals:
-        return _dim(WARNING, "isolated")
+        return _dim(WARNING, "isolated", extra)
     if "inconsistent" in signals:
-        return _dim(WARNING, "inconsistent")
+        return _dim(WARNING, "inconsistent", extra)
     if usage_warning == "mirror_zero_usage":
-        return _dim(WARNING, "mirror_zero_usage")
+        return _dim(WARNING, "mirror_zero_usage", extra)
+    if type(base_overhead) is int and base_overhead > limit:
+        return _dim(WARNING, "input_overhead", {"base_overhead": base_overhead, "max_base_overhead": limit})
     if "no_excess" in signals:
-        return _dim(OK, "no_excess")
+        return _dim(OK, "no_excess", extra)
     if usage_status == "missing":
-        return _dim(INCONCLUSIVE, "missing_usage")
+        return _dim(INCONCLUSIVE, "missing_usage", extra)
     if tokens_data.get("has_tokenizer") is False or (
         usage_status == "ok" and signals <= {None, "unknown"}
     ):
-        return _dim(INCONCLUSIVE, "no_tokenizer")
-    return _dim(INCONCLUSIVE, "no_data")
+        return _dim(INCONCLUSIVE, "no_tokenizer", extra)
+    return _dim(INCONCLUSIVE, "no_data", extra)
+
+
+def summarize_capabilities(api_rows) -> dict:
+    """Summarize extended API rows into concise router-ready capability flags and unsupported features."""
+    grouped: dict[str, list[dict]] = {}
+    for row in api_rows or ():
+        scen = row.get("scenario")
+        if not scen:
+            continue
+        cap = _SCENARIO_TO_CAPABILITY.get(scen, scen)
+        grouped.setdefault(cap, []).append(row)
+
+    capabilities = {}
+    supported, unsupported, inconclusive = [], {}, []
+    for cap, rows in grouped.items():
+        statuses = [r.get("status") for r in rows]
+        if all(s == "SKIPPED" for s in statuses):
+            capabilities[cap] = {"status": "skipped", "reasons": [], "scenarios": [r.get("scenario") for r in rows]}
+            continue
+        failed = [r for r in rows if r.get("status") == "FAIL"]
+        if failed:
+            reasons = list(dict.fromkeys(r.get("reason") or "failed" for r in failed))
+            capabilities[cap] = {"status": "unsupported", "reasons": reasons, "scenarios": [r.get("scenario") for r in failed]}
+            unsupported[cap] = reasons
+            continue
+        incomp = [
+            r
+            for r in rows
+            if r.get("status") in ("INCONCLUSIVE", "INCOMPLETE")
+            or (r.get("status") == "SKIPPED" and r.get("reason") == "target_stopped")
+        ]
+        if incomp:
+            reasons = list(dict.fromkeys(r.get("reason") or "inconclusive" for r in incomp))
+            capabilities[cap] = {"status": "inconclusive", "reasons": reasons, "scenarios": [r.get("scenario") for r in incomp]}
+            inconclusive.append(cap)
+            continue
+        capabilities[cap] = {"status": "supported", "reasons": [], "scenarios": [r.get("scenario") for r in rows]}
+        supported.append(cap)
+
+    return {
+        "capabilities": capabilities,
+        "supported": supported,
+        "unsupported": unsupported,
+        "inconclusive": inconclusive,
+    }
+
+
+def compare_capabilities(reference_rows, candidate_rows) -> dict:
+    """Compare a candidate/reverse-proxy against a reference gateway to highlight missing router features."""
+    ref = summarize_capabilities(reference_rows)
+    cand = summarize_capabilities(candidate_rows)
+    ref_caps, cand_caps = ref["capabilities"], cand["capabilities"]
+
+    missing_vs_reference = {}
+    inconclusive_vs_reference = {}
+    both_supported = []
+    reference_only_issues = {}
+
+    for cap in sorted(set(ref_caps) | set(cand_caps)):
+        r_info = ref_caps.get(cap)
+        c_info = cand_caps.get(cap)
+        r_st = r_info["status"] if r_info else None
+        c_st = c_info["status"] if c_info else None
+        if r_st == "supported" and c_st == "supported":
+            both_supported.append(cap)
+        elif r_st == "supported" and c_st == "unsupported":
+            missing_vs_reference[cap] = list(c_info["reasons"])
+        elif r_st == "supported" and c_st == "inconclusive":
+            inconclusive_vs_reference[cap] = list(c_info["reasons"])
+        elif r_st == "unsupported":
+            reference_only_issues[cap] = list(r_info["reasons"])
+
+    if missing_vs_reference:
+        parts = [f"{cap} ({', '.join(reasons)})" for cap, reasons in missing_vs_reference.items()]
+        summary_line = "missing vs reference: " + ", ".join(parts)
+    else:
+        summary_line = "matches reference on all tested capabilities"
+
+    return {
+        "missing_vs_reference": missing_vs_reference,
+        "inconclusive_vs_reference": inconclusive_vs_reference,
+        "both_supported": both_supported,
+        "reference_only_issues": reference_only_issues,
+        "reference": ref,
+        "candidate": cand,
+        "summary_line": summary_line,
+    }
 
 
 def _trust_inconclusive_reason(trust_report: dict) -> str:

@@ -60,7 +60,7 @@ def register(sub):
     p.add_argument("--dubias-root", help="Доверенный локальный каталог Dubias с SDK и банком")
     p.add_argument("--fingerprint-only", action="store_true", help="Только Dubias, без сценариев API")
     p.add_argument("--max-calls", type=int, default=1, help="Предел запросов на весь запуск")
-    p.add_argument("--max-tokens", type=int, default=2048, help="Лимит обычного ответа, от 1 до 8192")
+    p.add_argument("--max-tokens", type=int, default=None, help="Лимит обычного ответа, от 1 до 8192 (по умолчанию 2048, для --fingerprint-only 6144)")
     p.add_argument(
         "--max-transient-failures",
         type=int,
@@ -238,6 +238,10 @@ def _prepare(args):
         or args.stream_profile != "strict"
     ):
         raise SettingsError("Для параметров шлюза и сравнения нужен --base-url.")
+    if args.max_tokens is None:
+        from .fingerprint_flow import DEFAULT_DUBIAS_MAX_TOKENS
+
+        args.max_tokens = DEFAULT_DUBIAS_MAX_TOKENS if getattr(args, "fingerprint_only", False) else 2048
     if not 1 <= args.max_tokens <= 8192 or args.max_calls < 1:
         raise SettingsError("Проверьте --max-calls и --max-tokens.")
     if not 1 <= getattr(args, "max_transient_failures", MAX_TRANSIENT_FAILURES) <= 10:

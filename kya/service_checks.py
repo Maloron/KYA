@@ -234,7 +234,7 @@ def _fingerprint(target, plan, adapter, meter, out, capture):
         out["status"] = "NO_COVERAGE"
         return
     ask = detector.ask if synthetic else adapter.ask
-    cap = plan.get("max_tokens", 2048)
+    cap = plan.get("max_tokens", fingerprint_flow.DEFAULT_DUBIAS_MAX_TOKENS)
 
     def exchange(prompt):
         status, text = meter.call(ask, target, prompt, max_tokens=cap)
