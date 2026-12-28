@@ -326,3 +326,22 @@ def test_parse_models_payload_supports_openai_and_gemini_and_cli_rejects_non_loo
 
     rc = ui_server.main(SimpleNamespace(host="0.0.0.0", port=8787))
     assert rc == 2
+
+
+def test_ui_static_assets_serve_cleanly_and_avoid_innerhtml(tmp_path):
+    host = ui_server.UIHost(service_db=tmp_path / "svc.sqlite", enable_worker=False)
+    app = ui_server.create_ui_app(host)
+
+    for route, mime in (
+        ("/", "text/html"),
+        ("/static/styles.css", "text/css"),
+        ("/static/app.js", "application/javascript"),
+    ):
+        status, hdrs, body = _call_wsgi(app, route)
+        assert status == 200
+        assert hdrs["Content-Type"].startswith(mime)
+        assert len(body) > 100
+
+    # Enforce XSS safety: no innerHTML usage in UI script
+    app_js = (Path(__file__).resolve().parent.parent / "kya" / "ui_static" / "app.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in app_js

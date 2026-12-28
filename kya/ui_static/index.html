@@ -4,11 +4,232 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="kya-csrf" content="__KYA_CSRF_TOKEN__" />
-  <title>KYA - Локальная панель мониторинга</title>
+  <title>KYA - Локальная панель мониторинга LLM</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div id="app">Loading KYA UI...</div>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <h1>KYA</h1>
+        <span class="subtitle">Светофор провайдеров LLM</span>
+      </div>
+      <div id="status-badges" class="badges"></div>
+    </div>
+    <div class="topbar-right">
+      <span id="last-updated" class="muted small"></span>
+      <button id="btn-refresh" class="btn btn-secondary" type="button">Обновить</button>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="Разделы панели">
+    <button class="tab active" data-tab="matrix" type="button">1. Светофор</button>
+    <button class="tab" data-tab="compare" type="button">2. Сравнение с эталоном</button>
+    <button class="tab" data-tab="history" type="button">3. История и замеры</button>
+    <button class="tab" data-tab="manage" type="button">4. Управление и /models</button>
+  </nav>
+
+  <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <main class="container">
+    <!-- TAB 1: MATRIX -->
+    <section id="view-matrix" class="view active">
+      <div id="kpi-strip" class="kpi-strip"></div>
+
+      <div class="card filter-bar">
+        <div class="filter-group">
+          <label for="f-model">Модель</label>
+          <input id="f-model" type="text" placeholder="gpt-5.4, claude, gemini..." />
+        </div>
+        <div class="filter-group">
+          <label for="f-provider">Провайдер</label>
+          <select id="f-provider"><option value="">Все провайдеры</option></select>
+        </div>
+        <div class="filter-group">
+          <label for="f-api">API</label>
+          <select id="f-api"><option value="">Все API</option></select>
+        </div>
+        <div class="filter-group">
+          <label for="f-status">Статус</label>
+          <select id="f-status">
+            <option value="">Все уровни</option>
+            <option value="OK">OK (зеленый)</option>
+            <option value="WARNING">WARNING (желтый)</option>
+            <option value="CRITICAL">CRITICAL (красный)</option>
+            <option value="INCONCLUSIVE">INCONCLUSIVE (серый)</option>
+          </select>
+        </div>
+        <div class="filter-actions">
+          <button id="btn-clear-filters" class="btn btn-ghost" type="button">Сбросить</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Матрица провайдер x модель</h2>
+            <p class="muted small">Нажмите на любую ячейку, чтобы открыть детальную карточку по всем 7 направлениям.</p>
+          </div>
+          <div class="legend">
+            <span class="pill pill-ok">OK - чисто</span>
+            <span class="pill pill-warning">WARNING - нюанс, не отключать</span>
+            <span class="pill pill-critical">CRITICAL - крит</span>
+            <span class="pill pill-inconclusive">INCONCLUSIVE - мало данных</span>
+          </div>
+        </div>
+        <div id="matrix-container" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: COMPARE -->
+    <section id="view-compare" class="view">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Сравнение кандидата / реверсера с эталоном</h2>
+            <p class="muted small">Показывает, каких функций API реально не хватает кандидату для роутера VseLLM, отдельно от ограничений самой модели.</p>
+          </div>
+        </div>
+        <div class="compare-controls">
+          <div class="filter-group grow">
+            <label for="cmp-ref">Эталон (reference)</label>
+            <select id="cmp-ref"></select>
+          </div>
+          <div class="filter-group grow">
+            <label for="cmp-cand">Кандидат / реверсер</label>
+            <select id="cmp-cand"></select>
+          </div>
+          <div class="filter-actions">
+            <button id="btn-swap-compare" class="btn btn-secondary" type="button">Поменять</button>
+            <button id="btn-run-compare" class="btn btn-primary" type="button">Сравнить</button>
+          </div>
+        </div>
+      </div>
+      <div id="compare-result"></div>
+    </section>
+
+    <!-- TAB 3: HISTORY -->
+    <section id="view-history" class="view">
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Глубокие проверки (service.sqlite)</h2>
+              <p class="muted small">Нажмите на строку, чтобы увидеть шаги API, Quality и Dubias.</p>
+            </div>
+            <div class="inline-filters">
+              <select id="h-kind">
+                <option value="">Все типы</option>
+                <option value="onboarding">onboarding</option>
+                <option value="weekly">weekly</option>
+                <option value="daily">daily</option>
+              </select>
+              <select id="h-status">
+                <option value="">Все статусы</option>
+                <option value="PASS">PASS</option>
+                <option value="FAIL">FAIL</option>
+                <option value="INCOMPLETE">INCOMPLETE</option>
+                <option value="QUEUED">QUEUED</option>
+                <option value="RUNNING">RUNNING</option>
+              </select>
+            </div>
+          </div>
+          <div id="service-jobs-wrap" class="table-wrap"></div>
+          <div id="job-detail-box" class="detail-box hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Замеры мониторинга (monitor.sqlite, read-only)</h2>
+              <p class="muted small">Uptime, TTFT, total_ms, кэш и токены. stream_tps указан справочно.</p>
+            </div>
+            <div class="inline-filters">
+              <select id="m-provider"><option value="">Все провайдеры</option></select>
+            </div>
+          </div>
+          <div id="monitor-samples-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: MANAGE & /MODELS -->
+    <section id="view-manage" class="view">
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Расписание, бюджет и воркер</h2>
+              <p class="muted small">Управление поверх service_http.py (защищено CSRF и ревизиями).</p>
+            </div>
+          </div>
+          <div id="overview-box"></div>
+          <div class="action-row">
+            <button id="btn-toggle-schedule" class="btn btn-primary" type="button">Включить / Пауза</button>
+            <button id="btn-tick" class="btn btn-secondary" type="button">Запустить тик воркера</button>
+          </div>
+
+          <h3 class="section-title">Настроенные цели (service.sqlite)</h3>
+          <p class="muted small">Кнопка "Проверить" запускает полную проверку API + Quality + Dubias. Данные monitor.sqlite обновляются отдельно.</p>
+          <div id="targets-table-wrap" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Провайдеры и выбор моделей из /models</h2>
+              <p class="muted small">Ключи берутся только из локального .env и никогда не передаются в браузер.</p>
+            </div>
+          </div>
+          <div id="providers-list" class="providers-list"></div>
+
+          <div class="models-toolbar">
+            <div class="filter-group grow">
+              <label for="models-provider">Провайдер для /models</label>
+              <select id="models-provider"></select>
+            </div>
+            <div class="filter-group">
+              <label for="models-api">Протокол API</label>
+              <select id="models-api">
+                <option value="chat">chat</option>
+                <option value="messages">messages</option>
+                <option value="responses">responses</option>
+                <option value="gemini">gemini</option>
+              </select>
+            </div>
+            <div class="filter-actions">
+              <button id="btn-fetch-models" class="btn btn-secondary" type="button">Загрузить /models</button>
+            </div>
+          </div>
+
+          <div id="models-notice" class="notice hidden"></div>
+
+          <div id="models-picker-area" class="hidden">
+            <div class="models-filter-row">
+              <input id="models-search" type="text" placeholder="Фильтр моделей..." />
+              <button id="btn-add-models" class="btn btn-primary" type="button">Добавить выбранные</button>
+            </div>
+            <div id="models-list-wrap" class="models-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- PAIR DETAIL DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="pair-drawer" class="drawer hidden" aria-label="Карточка пары">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawer-title">Карточка пары</h2>
+        <div id="drawer-subtitle" class="muted small"></div>
+      </div>
+      <button id="btn-close-drawer" class="btn btn-ghost" type="button">Закрыть</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
   <script src="/static/app.js"></script>
 </body>
 </html>
