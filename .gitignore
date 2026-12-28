@@ -24,6 +24,7 @@ __pycache__/
 !economy.example.json
 !quality.example.json
 !/cadence.example.json
+!ui.example.json
 !acceptance.example.json
 !judge.example.json
 !observe.example.json
@@ -37,6 +38,7 @@ __pycache__/
 *.pem
 *.key
 *.html
+!kya/ui_static/index.html
 local/
 out/
 reports/

@@ -1,0 +1,43 @@
+{
+  "format": "kya.ui/1",
+  "providers": {
+    "requesty": {
+      "base_url": "https://router.requesty.ai/v1",
+      "key_env": "REQUESTY_KEY",
+      "auth": "bearer",
+      "apis": ["chat", "messages"],
+      "reference": true,
+      "default_cases": ["text.json", "text.sse", "tool.json", "tool.sse"],
+      "rates": {
+        "daily_usd": "0.0005",
+        "api_usd": "0.01",
+        "quality_usd": "0.005",
+        "dubias_usd": null
+      }
+    },
+    "routapi": {
+      "base_url": "https://api.routapi.com/v1",
+      "key_env": "ROUTAPI_KEY",
+      "auth": "bearer",
+      "apis": ["chat"],
+      "reference": false,
+      "default_cases": ["text.json", "text.sse", "tool.json", "tool.sse"],
+      "rates": {
+        "daily_usd": "0.0005",
+        "api_usd": "0.01",
+        "quality_usd": "0.005",
+        "dubias_usd": null
+      }
+    }
+  },
+  "model_aliases": {},
+  "openrouter_models": {},
+  "monitor_bindings": {},
+  "thresholds": {
+    "or_degradation_pct": 70.0,
+    "or_min_delta_ms": 500.0,
+    "or_min_samples": 3,
+    "or_window": 5,
+    "max_base_overhead": 100
+  }
+}

@@ -312,7 +312,7 @@ def main(argv=None):
             p.add_argument("--control", action="append", default=[], metavar="TAG")
         p.add_argument("--json", action="store_true", help="Результат в JSON")
         p.add_argument("--out", type=Path, help="Создать новый файл результата")
-    from . import bank_cli, baseline, live, monitor, observe, sync, workflow_cli
+    from . import bank_cli, baseline, live, monitor, observe, sync, ui_server, workflow_cli
 
     bank_cli.register(sub)
     workflow_cli.register(sub)
@@ -321,7 +321,10 @@ def main(argv=None):
     monitor.register(sub)
     observe.register(sub)
     sync.register(sub)
+    ui_server.register(sub)
     args = cli.parse_args(argv)
+    if args.command == "ui":
+        return ui_server.main(args)
     if args.command in ("trust", "cadence"):
         return workflow_cli.main(args, load)
     if args.command == "bank":
