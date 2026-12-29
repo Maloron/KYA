@@ -345,3 +345,63 @@ def test_ui_static_assets_serve_cleanly_and_avoid_innerhtml(tmp_path):
     # Enforce XSS safety: no innerHTML usage in UI script
     app_js = (Path(__file__).resolve().parent.parent / "kya" / "ui_static" / "app.js").read_text(encoding="utf-8")
     assert "innerHTML" not in app_js
+
+
+def test_api_base_urls_routing_detector_wiring_and_threaded_server(tmp_path):
+    cfg = {
+        "format": "kya.ui/1",
+        "providers": {
+            "linkmodel": {
+                "base_url": "https://api.linkmodel.ai/v1",
+                "api_base_urls": {"gemini": "https://api.linkmodel.ai/v1beta"},
+                "key_env": "LINKMODEL_KEY",
+                "auth": "bearer",
+                "apis": ["chat", "gemini"],
+            }
+        },
+    }
+    fake_detector = object()
+    host = ui_server.UIHost(
+        service_db=tmp_path / "live.sqlite",
+        ui_config=cfg,
+        env_overrides={"LINKMODEL_KEY": "sk-test-key"},
+        live_mode=True,
+        detector=fake_detector,
+        enable_worker=False,
+    )
+    app = ui_server.create_ui_app(host)
+
+    status, _, body = _call_wsgi(app, "/v1/ui/status")
+    assert status == 200
+    st = json.loads(body)
+    assert st["service_available"] is True
+    assert st["dubias_available"] is True
+
+    # Add one chat model and one gemini model -> verify separate base URLs and detector propagation
+    status, _, body = _call_wsgi(
+        app,
+        "/v1/ui/targets/add",
+        method="POST",
+        data={"provider": "linkmodel", "models": ["gpt-5.4"], "api": "chat", "revision": 0},
+        csrf=host.csrf_token,
+    )
+    assert status == 200
+    chat_tid = json.loads(body)["added"][0]["id"]
+
+    status, _, body = _call_wsgi(
+        app,
+        "/v1/ui/targets/add",
+        method="POST",
+        data={"provider": "linkmodel", "models": ["gemini-3.5-flash-lite"], "api": "gemini", "revision": 1},
+        csrf=host.csrf_token,
+    )
+    assert status == 200
+    gem_tid = json.loads(body)["added"][0]["id"]
+
+    chat_adapter = host.service._adapters[("linkmodel", chat_tid, "gpt-5.4", "chat")]
+    gem_adapter = host.service._adapters[("linkmodel", gem_tid, "gemini-3.5-flash-lite", "gemini")]
+    assert chat_adapter._endpoint.path == "/v1/chat/completions"
+    assert gem_adapter._endpoint.path == "/v1beta"
+    assert chat_adapter.detector is fake_detector
+    assert gem_adapter.detector is fake_detector
+    assert issubclass(ui_server._ThreadedWSGIServer, ui_server.ThreadingMixIn)

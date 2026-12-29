@@ -18,6 +18,82 @@
     CRITICAL: "CRITICAL",
     INCONCLUSIVE: "INCONCLUSIVE",
   };
+  const REASON_LABELS = {
+    passed: "проверки пройдены",
+    matched: "совпадает с эталоном",
+    healthy: "доступен",
+    ok: "в норме",
+    ok_vs_or: "в норме против OpenRouter",
+    reuse: "кэш переиспользуется",
+    no_excess: "накрутки нет",
+    stable: "стабильно",
+    consistent: "модель подтверждена",
+    no_data: "нет данных",
+    no_cache_counter: "нет счетчика кэша",
+    no_tokenizer: "нет локального токенизатора",
+    low_samples: "мало замеров",
+    learning: "идет калибровка (нужно 3 прогона)",
+    truncated_max_tokens: "обрезка по max_tokens (Dubias)",
+    incomplete_dubias: "серия Dubias не завершена",
+    no_quality_history: "нет истории Quality",
+    no_reuse: "кэш не срабатывает",
+    input_overhead: "превышен базовый оверхед токенов",
+    mirror_zero_usage: "нулевые зеркальные поля usage",
+    latency_degraded_vs_or: "медленнее OpenRouter (>70%)",
+    slow_ttft: "медленный TTFT",
+    slow_total: "медленный общий ответ",
+    slow_stream: "низкий stream_tps",
+    quality_watch: "разовая просадка Quality",
+    quality_drop: "падение качества Quality",
+    suspected_excess: "подозрение на накрутку токенов",
+    suspected_substitution: "подозрение на подмену модели",
+    recheck_identity: "нужна перепроверка модели",
+    http_status: "ошибка HTTP",
+    wrong_image_answer: "неверный ответ на изображение",
+    invalid_arguments: "сломаны аргументы tool call",
+    invalid_json: "невалидный JSON Schema",
+    unavailable: "провайдер недоступен (5xx/сеть)",
+    stale: "данные устарели",
+    hosting_conflict: "конфликт площадки",
+    "reject_limit:expected_rejection": "мягкое замечание reject_limit",
+  };
+
+  function humanReason(code) {
+    if (!code) return "-";
+    const raw = String(code);
+    if (REASON_LABELS[raw]) return REASON_LABELS[raw];
+    const colon = raw.indexOf(":");
+    if (colon > 0) {
+      const prefix = raw.slice(0, colon);
+      const rest = raw.slice(colon + 1);
+      const dimShort = {
+        uptime: "Uptime",
+        latency: "Скорость",
+        cache: "Кэш",
+        tokens: "Токены",
+        api: "API",
+        identity: "Dubias",
+        quality: "Quality",
+      }[prefix];
+      if (dimShort) {
+        return `${dimShort}: ${REASON_LABELS[rest] || rest}`;
+      }
+    }
+    return raw;
+  }
+
+  let pollTimer = null;
+  function updateAutoPoll() {
+    const busy = Boolean(state.status && state.status.worker && state.status.worker.busy);
+    if (busy && !pollTimer) {
+      pollTimer = setInterval(() => {
+        refreshAll();
+      }, 5000);
+    } else if (!busy && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
 
   const state = {
     status: null,
@@ -167,7 +243,7 @@
     box.appendChild(
       el("span", {
         class: st.monitor_available ? "pill pill-ok" : "pill pill-inconclusive",
-        text: st.monitor_available ? "monitor.sqlite: OK (RO)" : "monitor.sqlite: нет",
+        text: st.monitor_available ? "Мониторинг: только чтение" : "Мониторинг: не подключен",
       })
     );
     if (st.worker && st.worker.enabled) {
@@ -178,6 +254,7 @@
         })
       );
     }
+    updateAutoPoll();
   }
 
   function renderKpiStrip() {
@@ -328,9 +405,10 @@
           tr.appendChild(el("td", { class: "empty-cell", text: "-" }));
           continue;
         }
+        const rawReasons = pair.reasons && pair.reasons.length ? pair.reasons.join(", ") : "";
         const shortReason =
           pair.reasons && pair.reasons.length
-            ? pair.reasons.slice(0, 2).join(", ")
+            ? pair.reasons.slice(0, 2).map(humanReason).join("; ")
             : pair.overall === "OK"
               ? "проверенные направления чистые"
               : "нет данных";
@@ -360,7 +438,7 @@
             el("span", { class: pillClass(pair.overall), text: STATUS_LABELS[pair.overall] || pair.overall }),
             el("span", { class: "pill", text: `${pair.coverage.checked}/${pair.coverage.total}` })
           ),
-          el("div", { class: "cell-reason", title: shortReason, text: shortReason }),
+          el("div", { class: "cell-reason", title: rawReasons || shortReason, text: shortReason }),
           dots
         );
         tr.appendChild(el("td", null, btn));
@@ -378,7 +456,7 @@
   function renderDimensionCard(dimKey, dim, thresholds) {
     const details = dim.details || {};
     const meta = dim.meta || {};
-    const rows = [kvRow("Причина", dim.reason || "-")];
+    const rows = [kvRow("Причина", dim.reason ? `${humanReason(dim.reason)} (${dim.reason})` : "-")];
 
     if (dimKey === "uptime") {
       rows.push(kvRow("Доступность", meta.availability_pct !== undefined && meta.availability_pct !== null ? `${meta.availability_pct}%` : "-"));
@@ -513,9 +591,7 @@
                 text: "Сравнить с эталоном",
                 onClick: () => {
                   closePairDrawer();
-                  switchTab("compare");
-                  document.getElementById("cmp-cand").value = pair.pair_id;
-                  runCompare();
+                  openCompareForCandidate(pair);
                 },
               })
             : null
@@ -611,6 +687,32 @@
   }
 
   /* TAB 2: COMPARE */
+  function openCompareForCandidate(pair) {
+    switchTab("compare");
+    const eligible = state.unfilteredPairs.filter((p) => p.has_api_rows);
+    const refSel = document.getElementById("cmp-ref");
+    const candSel = document.getElementById("cmp-cand");
+    const matchingRef =
+      eligible.find(
+        (p) =>
+          p.pair_id !== pair.pair_id &&
+          p.is_reference &&
+          p.canonical_model === pair.canonical_model &&
+          p.api === pair.api
+      ) ||
+      eligible.find(
+        (p) => p.pair_id !== pair.pair_id && p.is_reference && p.canonical_model === pair.canonical_model
+      ) ||
+      eligible.find(
+        (p) => p.pair_id !== pair.pair_id && p.canonical_model === pair.canonical_model && p.api === pair.api
+      ) ||
+      eligible.find((p) => p.pair_id !== pair.pair_id && p.is_reference) ||
+      eligible[0];
+    if (matchingRef) refSel.value = matchingRef.pair_id;
+    candSel.value = pair.pair_id;
+    runCompare();
+  }
+
   function populateCompareSelects() {
     const refSel = document.getElementById("cmp-ref");
     const candSel = document.getElementById("cmp-cand");
@@ -893,6 +995,11 @@
     btn.textContent = st && st.service_enabled ? "Поставить расписание на паузу" : "Включить расписание";
     btn.disabled = !st || !st.service_configured;
 
+    const addBtn = document.getElementById("btn-add-models");
+    if (addBtn) {
+      addBtn.disabled = !st || !st.service_available;
+      addBtn.title = st && !st.service_available ? "Для сохранения целей запустите сервер с --service-db" : "";
+    }
     if (!ov) {
       box.appendChild(el("p", { class: "muted small", text: "База service.sqlite еще не настроена (добавьте модели справа или подключите готовую БД)." }));
       return;
@@ -1121,11 +1228,23 @@
         showToast("Сначала включите расписание на вкладке 'Управление', чтобы поставить проверку в очередь.", true);
         return;
       }
-      await apiWrite("/v1/onboarding", "POST", {
+      const res = await apiWrite("/v1/onboarding", "POST", {
         revision: settings.revision,
         target: targetId,
       });
-      showToast(`Проверка (API + Quality + Dubias) для ${targetId} поставлена в очередь.`);
+      const job = res && res.job;
+      if (job && job.status === "QUEUED") {
+        showToast(`Проверка (API + Quality + Dubias) для ${targetId} поставлена в очередь (#${job.id}).`);
+        if (!pollTimer) {
+          pollTimer = setInterval(refreshAll, 5000);
+        }
+      } else if (job) {
+        showToast(
+          `Цель ${targetId} уже проверялась сегодня (статус: ${job.status}, задание #${job.id}). Новая проверка не запускалась.`
+        );
+      } else {
+        showToast(`Запрос проверки для ${targetId} обработан.`);
+      }
       await refreshAll();
     } catch (err) {
       showToast(`Не удалось запустить проверку: ${err.message}`, true);

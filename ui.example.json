@@ -17,6 +17,9 @@
     },
     "routapi": {
       "base_url": "https://api.routapi.com/v1",
+      "api_base_urls": {
+        "gemini": "https://api.routapi.com/v1beta"
+      },
       "key_env": "ROUTAPI_KEY",
       "auth": "bearer",
       "apis": ["chat"],

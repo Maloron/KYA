@@ -20,10 +20,11 @@ import time
 from contextlib import closing
 from http import HTTPStatus
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from urllib.parse import parse_qsl, urlsplit
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from . import baseline, cadence, contract, extended, openrouter_latency, service_http, ui_data
+from . import baseline, cadence, contract, extended, fingerprint, openrouter_latency, service_http, ui_data
 from .common import label, parse_json
 from .monitor_store import connect
 from .service import Service
@@ -123,6 +124,15 @@ def parse_ui_config(doc: dict | None) -> dict:
             not isinstance(u, str) or not _URL_RE.fullmatch(u) for u in extra_urls
         ):
             raise ValueError(f"invalid extra_base_urls for {name}")
+        api_base_urls_raw = info.get("api_base_urls") or {}
+        if not isinstance(api_base_urls_raw, dict):
+            raise ValueError(f"invalid api_base_urls for {name}")
+        api_base_urls: dict[str, str] = {}
+        for api_name, api_url in api_base_urls_raw.items():
+            if api_name not in contract.APIS or not isinstance(api_url, str) or not _URL_RE.fullmatch(api_url):
+                raise ValueError(f"invalid api_base_urls for {name}")
+            api_base_urls[api_name] = api_url.rstrip("/")
+        merged_extra = list(dict.fromkeys([u.rstrip("/") for u in extra_urls] + list(api_base_urls.values())))
         default_cases = info.get("default_cases") or list(_DEFAULT_CASES)
         valid_cases = {c.name for c in extended.profile("extended")}
         if (
@@ -138,8 +148,9 @@ def parse_ui_config(doc: dict | None) -> dict:
                     rates[rk] = info["rates"][rk]
         providers[name] = {
             "base_url": base_url.rstrip("/"),
+            "api_base_urls": api_base_urls,
             "models_url": models_url.rstrip("/") if models_url else None,
-            "extra_base_urls": [u.rstrip("/") for u in extra_urls],
+            "extra_base_urls": merged_extra,
             "key_env": key_env,
             "auth": auth,
             "apis": list(dict.fromkeys(apis)),
@@ -344,6 +355,7 @@ class UIHost:
         live_mode: bool = False,
         openrouter_cache=None,
         models_fetcher=None,
+        detector=None,
         service: Service | None = None,
         enable_worker: bool = True,
         poll_seconds: int = 30,
@@ -357,6 +369,7 @@ class UIHost:
         self.live_mode = bool(live_mode)
         self.openrouter_cache = openrouter_cache
         self._models_fetcher = models_fetcher or fetch_provider_models
+        self._detector = detector
         self._clock = clock
         self._csrf_token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
@@ -402,13 +415,15 @@ class UIHost:
                 raise RuntimeError("missing key")
             return val
 
+        endpoint_base = (pinfo.get("api_base_urls") or {}).get(api) or pinfo["base_url"]
         return ProviderAdapter(
             target=target_id,
             api=api,
             model=model,
             key_source=key_source,
-            base_url=pinfo["base_url"],
+            base_url=endpoint_base,
             auth=pinfo.get("auth", "bearer"),
+            detector=self._detector,
         )
 
     def _build_initial_adapters(self) -> dict:
@@ -436,7 +451,9 @@ class UIHost:
         return {
             "format": "kya.ui.status/1",
             "live_mode": self.live_mode,
+            "service_available": self.service is not None,
             "service_configured": bool(svc_settings and svc_settings.get("settings")),
+            "dubias_available": self._detector is not None,
             "service_mode": svc_settings["mode"] if svc_settings else None,
             "service_enabled": bool(svc_settings["enabled"]) if svc_settings else False,
             "service_revision": svc_settings["revision"] if svc_settings else 0,
@@ -911,6 +928,11 @@ class _QuietHandler(WSGIRequestHandler):
         return
 
 
+class _ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def register(sub) -> None:
     p = sub.add_parser("ui", allow_abbrev=False, help="Локальный веб-интерфейс светофора и истории KYA")
     p.add_argument("--service-db", type=Path, help="Путь к service.sqlite")
@@ -918,6 +940,7 @@ def register(sub) -> None:
     p.add_argument("--monitor-config", type=Path, help="Родной JSON-конфиг monitor для авто-связки провайдеров")
     p.add_argument("--config", type=Path, help="Конфиг локального UI (kya.ui/1, без секретов)")
     p.add_argument("--env-file", type=Path, help="Локальный .env с ключами (используется только в --live или для OpenRouter)")
+    p.add_argument("--dubias-root", type=Path, help="Локальный каталог Dubias для проверок Model identity в --live")
     p.add_argument("--live", action="store_true", help="Разрешить живые запросы к провайдерам и /models")
     p.add_argument(
         "--openrouter-latency",
@@ -947,6 +970,8 @@ def main(args) -> int:
             if or_key:
                 or_cache = openrouter_latency.OpenRouterLatencyCache(api_key=or_key)
 
+        detector = fingerprint.Detector(args.dubias_root) if getattr(args, "dubias_root", None) else None
+
         host = UIHost(
             service_db=args.service_db,
             monitor_db=args.monitor_db,
@@ -955,6 +980,7 @@ def main(args) -> int:
             env_overrides=env_map,
             live_mode=bool(args.live),
             openrouter_cache=or_cache,
+            detector=detector,
             enable_worker=not args.no_worker,
             poll_seconds=args.poll_seconds,
         )
@@ -963,7 +989,13 @@ def main(args) -> int:
         return 2
 
     wsgi_app = create_ui_app(host)
-    server = make_server(args.host, args.port, wsgi_app, handler_class=_QuietHandler)
+    server = make_server(
+        args.host,
+        args.port,
+        wsgi_app,
+        server_class=_ThreadedWSGIServer,
+        handler_class=_QuietHandler,
+    )
     host.start()
     mode_label = "LIVE (adapter)" if host.live_mode else "OFFLINE / simulation"
     print(f"KYA UI запущен: http://{args.host}:{args.port} [{mode_label}] (Ctrl+C для остановки)", flush=True)
