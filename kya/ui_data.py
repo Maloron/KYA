@@ -788,6 +788,8 @@ def _extract_monitor_signals(
             "has_tokenizer": has_tokenizer,
             "max_base_overhead": thresholds["max_base_overhead"],
         }
+        output_checks = [c for c in (counts.get("output_checks") or []) if isinstance(c, dict)]
+        input_steps = [c for c in (counts.get("input_steps") or []) if isinstance(c, dict)]
         result["tokens_meta"] = {
             "source_target": token_target["target"],
             "scenario": token_target["scenario"],
@@ -798,6 +800,8 @@ def _extract_monitor_signals(
             "reported_short": reported_short,
             "local_short": local_short,
             "base_overhead": base_overhead,
+            "output_checks": output_checks,
+            "input_steps": input_steps,
             "tokenizer": counts.get("kind"),
             "thresholds": {"max_base_overhead": thresholds["max_base_overhead"]},
             "at": econ["at"],

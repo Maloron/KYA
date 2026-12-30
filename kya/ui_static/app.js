@@ -513,7 +513,17 @@
         )
       );
       if (meta.reported_short !== undefined && meta.local_short !== undefined && meta.reported_short !== null) {
-        rows.push(kvRow("Short (отчет / локально)", `${meta.reported_short} / ${meta.local_short}`));
+        rows.push(kvRow("Вход short (отчет / локально)", `${meta.reported_short} / ${meta.local_short}`));
+      }
+      if (Array.isArray(meta.output_checks) && meta.output_checks.length) {
+        const worst = meta.output_checks.reduce((a, b) => (Math.abs(b.delta || 0) > Math.abs(a.delta || 0) ? b : a));
+        const sign = (worst.delta || 0) >= 0 ? "+" : "";
+        rows.push(
+          kvRow(
+            "Выход (отчет / локально)",
+            `${worst.reported} / ${worst.local} (${sign}${worst.delta}, допуск ядра +/-${worst.tolerance})`
+          )
+        );
       }
       if (meta.input_signal || meta.output_signal) {
         rows.push(kvRow("Сигналы (in / out)", `${meta.input_signal || "-"} / ${meta.output_signal || "-"}`));
