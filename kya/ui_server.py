@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from copy import copy
 from http import HTTPStatus
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -279,6 +280,42 @@ def _has_running_jobs(service_db: Path | None) -> bool:
         return running is not None
 
 
+class _CanonicalDetector:
+    """Thin UI-host wrapper around `fingerprint.Detector` that resolves prefixed gateway IDs.
+
+    Leaves `fingerprint.Detector` strict and untouched while allowing gateway models like
+    `openai/gpt-5.6-luna` or `anthropic/claude-sonnet-4-6` to match the Dubias bank.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.built_at = getattr(inner, "built_at", None)
+        self.bank_sha256 = getattr(inner, "bank_sha256", None)
+
+    def __copy__(self):
+        return _CanonicalDetector(copy(self._inner))
+
+    def _resolve(self, model: str) -> str:
+        if self._inner.supports(model):
+            return model
+        canon = ui_data.canonical_model(model)
+        if canon and canon != model and self._inner.supports(canon):
+            return canon
+        return model
+
+    def supports(self, model: str) -> bool:
+        return self._inner.supports(self._resolve(model))
+
+    def bank_model(self, model: str) -> str:
+        return self._inner.bank_model(self._resolve(model))
+
+    def challenges(self):
+        return self._inner.challenges()
+
+    def analyze(self, outputs, *, tag: str, model: str):
+        return self._inner.analyze(outputs, tag=tag, model=self._resolve(model))
+
+
 class UIWorker:
     """Single dedicated background worker thread owned by UIHost. Never spawns ad-hoc threads."""
 
@@ -416,6 +453,9 @@ class UIHost:
             return val
 
         endpoint_base = (pinfo.get("api_base_urls") or {}).get(api) or pinfo["base_url"]
+        wrapped_detector = (
+            _CanonicalDetector(copy(self._detector)) if self._detector is not None else None
+        )
         return ProviderAdapter(
             target=target_id,
             api=api,
@@ -423,7 +463,7 @@ class UIHost:
             key_source=key_source,
             base_url=endpoint_base,
             auth=pinfo.get("auth", "bearer"),
-            detector=self._detector,
+            detector=wrapped_detector,
         )
 
     def _build_initial_adapters(self) -> dict:

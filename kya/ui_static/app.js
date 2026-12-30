@@ -31,12 +31,17 @@
     no_data: "нет данных",
     no_cache_counter: "нет счетчика кэша",
     no_tokenizer: "нет локального токенизатора",
+    no_coverage: "нет модели в банке Dubias",
+    missing_usage: "провайдер не вернул usage",
     low_samples: "мало замеров",
-    learning: "идет калибровка (нужно 3 прогона)",
+    learning: "идет калибровка Quality",
+    weak_reference: "слабый эталон Quality (<6 стабильных задач)",
     truncated_max_tokens: "обрезка по max_tokens (Dubias)",
     incomplete_dubias: "серия Dubias не завершена",
     no_quality_history: "нет истории Quality",
     no_reuse: "кэш не срабатывает",
+    partial: "частичный кэш (1 из 2 повторов)",
+    single_failure: "разовый сбой доступности",
     input_overhead: "превышен базовый оверхед токенов",
     mirror_zero_usage: "нулевые зеркальные поля usage",
     latency_degraded_vs_or: "медленнее OpenRouter (>70%)",
@@ -52,10 +57,13 @@
     wrong_image_answer: "неверный ответ на изображение",
     invalid_arguments: "сломаны аргументы tool call",
     invalid_json: "невалидный JSON Schema",
+    invalid_stream: "сломанный SSE-поток",
     unavailable: "провайдер недоступен (5xx/сеть)",
     stale: "данные устарели",
     hosting_conflict: "конфликт площадки",
     "reject_limit:expected_rejection": "мягкое замечание reject_limit",
+    "reject_limit:unrelated_rejection": "мягкое замечание reject_limit",
+    "reject_limit:invalid_error": "мягкое замечание reject_limit",
   };
 
   function humanReason(code) {
@@ -380,8 +388,12 @@
           el(
             "th",
             null,
-            el("span", { text: pname }),
-            isRef ? el("span", { class: "pill pill-ref", style: "margin-left:6px;", text: "эталон" }) : null
+            el(
+              "span",
+              { class: "th-provider" },
+              el("span", { text: pname }),
+              isRef ? el("span", { class: "pill pill-ref", text: "эталон" }) : null
+            )
           )
         )
       )
@@ -402,7 +414,9 @@
       for (const [pname] of providers) {
         const pair = row.cells.get(pname);
         if (!pair) {
-          tr.appendChild(el("td", { class: "empty-cell", text: "-" }));
+          tr.appendChild(
+            el("td", { class: "empty-cell" }, el("span", { class: "empty-badge", text: "не подключена" }))
+          );
           continue;
         }
         const rawReasons = pair.reasons && pair.reasons.length ? pair.reasons.join(", ") : "";
@@ -487,7 +501,7 @@
       rows.push(kvRow("stream_tps (справочно)", fmtNum(stps.p50, " t/s")));
     } else if (dimKey === "cache") {
       rows.push(kvRow("Статус кэша", meta.cache_status || "-"));
-      rows.push(kvRow("Hit rate", meta.hit_rate_pct !== undefined && meta.hit_rate_pct !== null ? `${meta.hit_rate_pct}%` : "-"));
+      rows.push(kvRow("Hit rate", fmtNum(meta.hit_rate_pct, "%")));
       if (meta.read_tokens !== undefined && meta.read_tokens !== null) rows.push(kvRow("Прочитано из кэша", `${meta.read_tokens} ток.`));
     } else if (dimKey === "tokens") {
       const overhead = details.base_overhead !== undefined ? details.base_overhead : meta.base_overhead;
@@ -524,7 +538,20 @@
       const correct = details.correct !== undefined ? details.correct : meta.score && meta.score.correct;
       const graded = details.graded !== undefined ? details.graded : meta.score && meta.score.graded;
       if (correct !== undefined && graded !== undefined) rows.push(kvRow("Счет задач", `${correct} / ${graded}`));
-      if (meta.trend && meta.trend.status) rows.push(kvRow("Тренд калибровки", meta.trend.status));
+      if (meta.trend && meta.trend.status) {
+        const refCount = Array.isArray(meta.trend.reference_jobs) ? meta.trend.reference_jobs.length : 0;
+        const stableCount = Array.isArray(meta.trend.stable) ? meta.trend.stable.length : 0;
+        let trendText = meta.trend.status;
+        if (meta.trend.status === "LEARNING") {
+          trendText =
+            refCount >= 3 && stableCount >= 6
+              ? `калибровка ${refCount}/3 (эталон готов: ${stableCount} задач, ждем 4-й контрольный прогон)`
+              : `калибровка ${refCount}/3`;
+        } else if (meta.trend.status === "WEAK_REFERENCE") {
+          trendText = `слабый эталон (${stableCount}/8 стабильных задач, нужно >=6)`;
+        }
+        rows.push(kvRow("Тренд калибровки", trendText));
+      }
       const fws = (details.format_warnings && Object.keys(details.format_warnings).length ? details.format_warnings : meta.format_warnings) || {};
       const fwKeys = Object.keys(fws);
       if (fwKeys.length) {

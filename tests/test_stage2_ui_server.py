@@ -402,6 +402,37 @@ def test_api_base_urls_routing_detector_wiring_and_threaded_server(tmp_path):
     gem_adapter = host.service._adapters[("linkmodel", gem_tid, "gemini-3.5-flash-lite", "gemini")]
     assert chat_adapter._endpoint.path == "/v1/chat/completions"
     assert gem_adapter._endpoint.path == "/v1beta"
-    assert chat_adapter.detector is fake_detector
-    assert gem_adapter.detector is fake_detector
+    assert isinstance(chat_adapter.detector, ui_server._CanonicalDetector)
+    assert isinstance(gem_adapter.detector, ui_server._CanonicalDetector)
+    assert chat_adapter.detector is not gem_adapter.detector
     assert issubclass(ui_server._ThreadedWSGIServer, ui_server.ThreadingMixIn)
+
+
+def test_canonical_detector_strips_gateway_prefix_without_mutating_inner():
+    class _StrictInner:
+        built_at = "2026-12-22"
+        bank_sha256 = "abc"
+        models = {"gpt-5.6-luna", "claude-sonnet-4.6"}
+
+        def supports(self, m):
+            return m in self.models or (m == "claude-sonnet-4-6")
+
+        def bank_model(self, m):
+            if m == "claude-sonnet-4-6":
+                return "claude-sonnet-4.6"
+            if m in self.models:
+                return m
+            raise ValueError("no match")
+
+        def challenges(self):
+            return ["p1", "p2", "p3"]
+
+        def analyze(self, outputs, *, tag, model):
+            return {"tag": tag, "model": self.bank_model(model), "decision": "scored"}
+
+    wrapped = ui_server._CanonicalDetector(_StrictInner())
+    assert wrapped.supports("openai/gpt-5.6-luna") is True
+    assert wrapped.bank_model("openai/gpt-5.6-luna") == "gpt-5.6-luna"
+    assert wrapped.supports("anthropic/claude-sonnet-4-6") is True
+    assert wrapped.bank_model("anthropic/claude-sonnet-4-6") == "claude-sonnet-4.6"
+    assert wrapped.analyze(["a", "b", "c"], tag="t1", model="anthropic/claude-sonnet-4-6")["model"] == "claude-sonnet-4.6"

@@ -370,7 +370,7 @@ table {
 
 th, td {
   text-align: left;
-  padding: 9px 10px;
+  padding: 8px 8px;
   border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
@@ -383,18 +383,24 @@ th {
   white-space: nowrap;
 }
 
+.th-provider {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .matrix-table td.model-col {
-  min-width: 190px;
+  min-width: 145px;
   font-weight: 600;
   background: var(--surface-alt);
 }
 
 .matrix-cell-btn {
   width: 100%;
-  min-width: 175px;
+  min-width: 150px;
   text-align: left;
   border-radius: 8px;
-  padding: 9px 10px;
+  padding: 8px 9px;
   border: 1px solid var(--border);
   cursor: pointer;
   background: var(--surface);
@@ -427,7 +433,7 @@ th {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 210px;
+  max-width: 185px;
 }
 
 .mini-dots {
@@ -449,8 +455,19 @@ th {
 .dot-inconclusive { background: #cbd5e1; }
 
 .empty-cell {
-  color: #cbd5e1;
+  color: #94a3b8;
   text-align: center;
+  vertical-align: middle;
+}
+
+.empty-badge {
+  display: inline-block;
+  font-size: 11px;
+  color: #94a3b8;
+  background: var(--surface-alt);
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
 }
 
 /* Split layout */

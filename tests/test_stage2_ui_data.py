@@ -151,7 +151,8 @@ def test_canonical_model_and_openrouter_slug_resolution():
 
     assert ui_data.openrouter_slug("openai/gpt-5.4") == "openai/gpt-5.4"
     assert ui_data.openrouter_slug("gpt-5.4") == "openai/gpt-5.4"
-    assert ui_data.openrouter_slug("claude-sonnet-4-6") == "anthropic/claude-sonnet-4-6"
+    assert ui_data.openrouter_slug("claude-sonnet-4-6") == "anthropic/claude-sonnet-4.6"
+    assert ui_data.openrouter_slug("anthropic/claude-sonnet-4-6") == "anthropic/claude-sonnet-4.6"
     assert ui_data.openrouter_slug("gemini-3.5-flash-lite") == "google/gemini-3.5-flash-lite"
     assert (
         ui_data.openrouter_slug("my-alias", overrides={"my-alias": "openai/gpt-5.4"})

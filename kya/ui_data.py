@@ -92,6 +92,17 @@ def canonical_model(model: str | None, *, aliases: dict[str, str] | None = None)
     return raw
 
 
+_CLAUDE_DASH_VER_RE = re.compile(r"^(claude-[a-z]+-)(\d+)-(\d+)$", re.I)
+
+
+def _normalize_or_model_part(model_part: str) -> str:
+    """OpenRouter names Claude point releases with a dot (claude-sonnet-4.6 vs 4-6)."""
+    m = _CLAUDE_DASH_VER_RE.match(model_part)
+    if m:
+        return f"{m.group(1)}{m.group(2)}.{m.group(3)}"
+    return model_part
+
+
 def openrouter_slug(
     model: str | None,
     *,
@@ -107,13 +118,16 @@ def openrouter_slug(
                 val = overrides[key]
                 return val if isinstance(val, str) and _OR_SLUG_RE.fullmatch(val) else None
     if raw and _OR_SLUG_RE.fullmatch(raw):
-        return raw
+        vendor, _, rest = raw.partition("/")
+        return f"{vendor}/{_normalize_or_model_part(rest)}"
     if canon and _OR_SLUG_RE.fullmatch(canon):
-        return canon
+        vendor, _, rest = canon.partition("/")
+        return f"{vendor}/{_normalize_or_model_part(rest)}"
     if canon:
+        norm_canon = _normalize_or_model_part(canon)
         for pattern, vendor in _MODEL_VENDOR_RULES:
-            if pattern.match(canon):
-                candidate = f"{vendor}/{canon}"
+            if pattern.match(norm_canon):
+                candidate = f"{vendor}/{norm_canon}"
                 if _OR_SLUG_RE.fullmatch(candidate):
                     return candidate
     return None
@@ -710,16 +724,18 @@ def _extract_monitor_signals(
                 cache_status = "reuse"
             else:
                 cache_status = "unknown"
+        raw_hit = csum.get("read_share_pct")
+        hit_pct = round(raw_hit, 1) if type(raw_hit) in (int, float) else None
         result["cache_input"] = {
             "status": cache_status,
-            "hit_rate_pct": csum.get("read_share_pct"),
+            "hit_rate_pct": hit_pct,
             "read_known": csum.get("read_known", 0),
         }
         result["cache_meta"] = {
             "source_target": cache_target["target"],
             "scenario": cache_target["scenario"],
             "cache_status": cache_status,
-            "hit_rate_pct": csum.get("read_share_pct"),
+            "hit_rate_pct": hit_pct,
             "read_tokens": csum.get("read_tokens"),
             "read_known": csum.get("read_known", 0),
             "at": econ["at"],
