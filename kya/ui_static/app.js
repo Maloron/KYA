@@ -71,6 +71,7 @@
     suspected_excess_vs_reference: "сильная накрутка токенов относительно эталона",
     inconsistent_vs_reference: "аномально мало токенов относительно эталона",
     both_unsupported: "не поддерживается моделью / эталоном",
+    excluded_by_catalog: "исключено каталогом модели",
   };
 
   function humanReason(code) {
@@ -561,6 +562,9 @@
         rows.push(
           kvRow(`Не поддерживается эталоном${refSuffix} (OK)`, details.both_unsupported.join(", "))
         );
+      }
+      if (details.excluded_by_catalog && details.excluded_by_catalog.length) {
+        rows.push(kvRow("Исключено каталогом модели (OK)", details.excluded_by_catalog.join(", ")));
       }
       if (details.soft_rejections && details.soft_rejections.length) {
         rows.push(kvRow("Замечание reject_limit (OK)", details.soft_rejections.join(", ")));

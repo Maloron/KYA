@@ -15,7 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import meter, monitor_stats, openrouter_latency, verdict
+from . import catalog, extended, meter, monitor_stats, openrouter_latency, verdict
 from .common import parse_json
 from .monitor_store import connect
 
@@ -147,6 +147,30 @@ def _match_reference_tokens(
                 "ref_output": r_row["output_tokens"] if has_out else None,
             }
     return None
+
+
+_BUNDLED_CATALOG = None
+_EXTENDED_BY_NAME = None
+
+
+def _catalog_excluded_scenarios(canon: str, raw_model: str, api: str) -> set[str]:
+    """Return builtin scenarios marked `excluded/*` in bundled `models.json` for `(model, api)`."""
+    global _BUNDLED_CATALOG, _EXTENDED_BY_NAME
+    if _BUNDLED_CATALOG is None:
+        _BUNDLED_CATALOG = catalog.load_catalog()
+    if _EXTENDED_BY_NAME is None:
+        _EXTENDED_BY_NAME = {c.name: c for c in extended.profile("extended")}
+    rule = next((row for row in _BUNDLED_CATALOG.entries if row.id == canon and row.api == api), None)
+    if rule is None and raw_model and raw_model != canon:
+        rule = next((row for row in _BUNDLED_CATALOG.entries if row.id == raw_model and row.api == api), None)
+    if rule is None:
+        return set()
+    gw = api == "chat"
+    return {
+        name
+        for name, case in _EXTENDED_BY_NAME.items()
+        if (rule.skip_reason(case, gateway_chat=gw) or "").startswith("excluded/")
+    }
 
 
 def default_thresholds() -> dict:
@@ -1065,10 +1089,12 @@ def _build_pairs(
                 if ref_cmp:
                     tokens_input["reference_comparison"] = ref_cmp
 
+        excluded_scenarios = _catalog_excluded_scenarios(canon, bucket["model"], api)
         uptime_input = mon_sig["uptime_input"] or svc_sig["daily_uptime_fallback"]
         eval_res = verdict.evaluate(
             api_rows=svc_sig["api_rows"],
             reference_api_rows=ref_api_rows,
+            excluded_scenarios=excluded_scenarios,
             quality=svc_sig["quality_input"],
             identity=svc_sig["identity_input"],
             trust=svc_sig["trust"],

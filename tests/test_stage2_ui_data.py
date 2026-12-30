@@ -677,16 +677,19 @@ def test_build_matrix_excludes_both_unsupported_for_candidates_against_reference
     svc_db = _create_service_db(
         tmp_path / "svc_bu.sqlite",
         targets=[
+            # Unknown future model (not in models.json) -> exercises reference both_unsupported fallback
+            {"id": "req-s60", "provider": "requesty", "model": "anthropic/claude-sonnet-6-0", "api": "chat", "enabled": True},
+            {"id": "clean-s60", "provider": "linkmodel", "model": "claude-sonnet-6-0", "api": "chat", "enabled": True},
+            {"id": "rout-s60", "provider": "routapi", "model": "anthropic/claude-sonnet-6-0", "api": "chat", "enabled": True},
+            # Known Claude 5.6 model -> catalog excluded_by_catalog keeps even reference OK
             {"id": "req-s56", "provider": "requesty", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "enabled": True},
-            {"id": "clean-s56", "provider": "linkmodel", "model": "claude-sonnet-5-6", "api": "chat", "enabled": True},
-            {"id": "rout-s56", "provider": "routapi", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "enabled": True},
         ],
         jobs=[
             {
                 "id": 1,
-                "target": "req-s56",
+                "target": "req-s60",
                 "provider": "requesty",
-                "model": "anthropic/claude-sonnet-5-6",
+                "model": "anthropic/claude-sonnet-6-0",
                 "api": "chat",
                 "kind": "weekly",
                 "status": "PASS",
@@ -714,9 +717,9 @@ def test_build_matrix_excludes_both_unsupported_for_candidates_against_reference
             },
             {
                 "id": 2,
-                "target": "clean-s56",
+                "target": "clean-s60",
                 "provider": "linkmodel",
-                "model": "claude-sonnet-5-6",
+                "model": "claude-sonnet-6-0",
                 "api": "chat",
                 "kind": "weekly",
                 "status": "PASS",
@@ -744,9 +747,9 @@ def test_build_matrix_excludes_both_unsupported_for_candidates_against_reference
             },
             {
                 "id": 3,
-                "target": "rout-s56",
+                "target": "rout-s60",
                 "provider": "routapi",
-                "model": "anthropic/claude-sonnet-5-6",
+                "model": "anthropic/claude-sonnet-6-0",
                 "api": "chat",
                 "kind": "weekly",
                 "status": "PASS",
@@ -772,6 +775,35 @@ def test_build_matrix_excludes_both_unsupported_for_candidates_against_reference
                     ],
                 },
             },
+            {
+                "id": 4,
+                "target": "req-s56",
+                "provider": "requesty",
+                "model": "anthropic/claude-sonnet-5-6",
+                "api": "chat",
+                "kind": "weekly",
+                "status": "PASS",
+                "result": {
+                    "mode": "adapter",
+                    "calls": 5,
+                    "status": "PASS",
+                    "elapsed_ms": 500.0,
+                    "steps": [
+                        {
+                            "kind": "api",
+                            "status": "PASS",
+                            "rows": [
+                                {"scenario": "text.json", "status": "PASS"},
+                                {"scenario": "auto.json", "status": "PASS"},
+                                {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+                                {"scenario": "reasoning_off.sse", "status": "FAIL", "reason": "unexpected_reasoning"},
+                            ],
+                        },
+                        {"kind": "quality", "status": "SKIPPED"},
+                        {"kind": "dubias", "status": "NO_COVERAGE"},
+                    ],
+                },
+            },
         ],
     )
     ui_config = {
@@ -783,19 +815,27 @@ def test_build_matrix_excludes_both_unsupported_for_candidates_against_reference
     }
 
     matrix = ui_data.build_matrix(service_db=svc_db, ui_config=ui_config)
-    by_prov = {p["provider"]: p for p in matrix["pairs"]}
+    by_key = {(p["provider"], p["canonical_model"]): p for p in matrix["pairs"]}
 
-    # Clean candidate (same forced failures as reference) -> OK + both_unsupported noted
-    assert by_prov["linkmodel"]["overall"] == "OK"
-    assert by_prov["linkmodel"]["dimensions"]["api"]["status"] == "OK"
-    assert by_prov["linkmodel"]["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
-    assert by_prov["linkmodel"]["dimensions"]["api"]["meta"]["reference_provider"] == "requesty"
+    # Clean candidate on unlisted model (same forced failures as reference) -> OK + both_unsupported noted
+    lm60 = by_key[("linkmodel", "claude-sonnet-6-0")]
+    assert lm60["overall"] == "OK"
+    assert lm60["dimensions"]["api"]["status"] == "OK"
+    assert lm60["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
+    assert lm60["dimensions"]["api"]["meta"]["reference_provider"] == "requesty"
 
     # Broken candidate (also fails dialogue.json) -> CRITICAL with only dialogue.json in failed_scenarios
-    assert by_prov["routapi"]["overall"] == "CRITICAL"
-    assert by_prov["routapi"]["dimensions"]["api"]["reason"] == "invalid_dialogue_code"
-    assert by_prov["routapi"]["dimensions"]["api"]["details"]["failed_scenarios"] == ["dialogue.json"]
-    assert by_prov["routapi"]["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
+    rt60 = by_key[("routapi", "claude-sonnet-6-0")]
+    assert rt60["overall"] == "CRITICAL"
+    assert rt60["dimensions"]["api"]["reason"] == "invalid_dialogue_code"
+    assert rt60["dimensions"]["api"]["details"]["failed_scenarios"] == ["dialogue.json"]
+    assert rt60["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
+
+    # Reference on known Claude 5.6 model -> catalog excluded_by_catalog keeps it OK
+    rq56 = by_key[("requesty", "claude-sonnet-5-6")]
+    assert rq56["overall"] == "OK"
+    assert rq56["dimensions"]["api"]["status"] == "OK"
+    assert rq56["dimensions"]["api"]["details"]["excluded_by_catalog"] == ["tool.json", "reasoning_off.sse"]
 
 
 def test_build_matrix_small_output_excess_and_reference_token_fallback(tmp_path):

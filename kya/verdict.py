@@ -70,7 +70,13 @@ def _dim(status: str, reason: str, details: dict | None = None) -> dict:
     return {"status": status, "reason": reason, "details": details or {}}
 
 
-def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> dict:
+def assess_api(
+    api_rows=None,
+    *,
+    trust_report=None,
+    reference_api_rows=None,
+    excluded_scenarios=None,
+) -> dict:
     """Evaluate Layer 1 API compatibility / SSE results into OK / WARNING / CRITICAL / INCONCLUSIVE."""
     if trust_report:
         api_checks = trust_report.get("api_checks") or {}
@@ -96,6 +102,16 @@ def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> 
             and r.get("reason") in _SOFT_REJECTION_REASONS
         )
 
+    excluded_set = set(excluded_scenarios or ())
+
+    def _is_catalog_excluded(r):
+        return (
+            bool(excluded_set)
+            and r.get("scenario") in excluded_set
+            and r.get("status") in ("FAIL", "INCONCLUSIVE")
+            and not _is_soft_rejection(r)
+        )
+
     ref_failed_scenarios = {
         r.get("scenario")
         for r in (reference_api_rows or ())
@@ -107,28 +123,38 @@ def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> 
             bool(ref_failed_scenarios)
             and r.get("status") == "FAIL"
             and not _is_soft_rejection(r)
+            and not _is_catalog_excluded(r)
             and r.get("scenario") in ref_failed_scenarios
         )
 
     soft_rejections = [r for r in rows if _is_soft_rejection(r)]
+    catalog_excluded = [r for r in rows if _is_catalog_excluded(r)]
+    cat_excluded_scenarios = [r.get("scenario") for r in catalog_excluded if r.get("scenario")]
     both_unsupported = [r for r in rows if _is_both_unsupported(r)]
     bu_scenarios = [r.get("scenario") for r in both_unsupported if r.get("scenario")]
     failed = [
         r
         for r in rows
-        if r.get("status") == "FAIL" and not _is_soft_rejection(r) and not _is_both_unsupported(r)
+        if r.get("status") == "FAIL"
+        and not _is_soft_rejection(r)
+        and not _is_catalog_excluded(r)
+        and not _is_both_unsupported(r)
     ]
     if failed:
         first_reason = failed[0].get("reason") or "api_failed"
         fail_details = {"failed_scenarios": [r.get("scenario") for r in failed]}
         if bu_scenarios:
             fail_details["both_unsupported"] = bu_scenarios
+        if cat_excluded_scenarios:
+            fail_details["excluded_by_catalog"] = cat_excluded_scenarios
         return _dim(CRITICAL, first_reason, fail_details)
 
     non_blocking = [
         r
         for r in rows
-        if r.get("status") == "INCONCLUSIVE" and r.get("reason") in _NON_BLOCKING_API_INCONCLUSIVE
+        if r.get("status") == "INCONCLUSIVE"
+        and r.get("reason") in _NON_BLOCKING_API_INCONCLUSIVE
+        and not _is_catalog_excluded(r)
     ]
     incomplete = [
         r
@@ -137,6 +163,7 @@ def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> 
             r.get("status") in ("INCONCLUSIVE", "INCOMPLETE")
             and r.get("reason") not in _NON_BLOCKING_API_INCONCLUSIVE
             and not _is_soft_rejection(r)
+            and not _is_catalog_excluded(r)
         )
         or (r.get("status") == "SKIPPED" and r.get("reason") == "target_stopped")
     ]
@@ -146,6 +173,8 @@ def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> 
         inc_details = {"incomplete_scenarios": [r.get("scenario") for r in incomplete], "passed": len(passed)}
         if bu_scenarios:
             inc_details["both_unsupported"] = bu_scenarios
+        if cat_excluded_scenarios:
+            inc_details["excluded_by_catalog"] = cat_excluded_scenarios
         return _dim(
             INCONCLUSIVE,
             reasons[0] if reasons else "incomplete_api",
@@ -158,6 +187,8 @@ def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> 
             nb_details = {"incomplete_scenarios": [r.get("scenario") for r in non_blocking], "passed": 0}
             if bu_scenarios:
                 nb_details["both_unsupported"] = bu_scenarios
+            if cat_excluded_scenarios:
+                nb_details["excluded_by_catalog"] = cat_excluded_scenarios
             if soft_notes:
                 nb_details["soft_rejections"] = soft_notes
             return _dim(
@@ -167,9 +198,16 @@ def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> 
             )
         if bu_scenarios:
             bu_details = {"both_unsupported": bu_scenarios, "passed": 0}
+            if cat_excluded_scenarios:
+                bu_details["excluded_by_catalog"] = cat_excluded_scenarios
             if soft_notes:
                 bu_details["soft_rejections"] = soft_notes
             return _dim(INCONCLUSIVE, "both_unsupported", bu_details)
+        if cat_excluded_scenarios:
+            ce_details = {"excluded_by_catalog": cat_excluded_scenarios, "passed": 0}
+            if soft_notes:
+                ce_details["soft_rejections"] = soft_notes
+            return _dim(INCONCLUSIVE, "excluded_by_catalog", ce_details)
         if soft_notes:
             return _dim(INCONCLUSIVE, "reject_limit_only", {"soft_rejections": soft_notes, "passed": 0})
         return _dim(INCONCLUSIVE, "no_executed_scenarios")
@@ -187,6 +225,8 @@ def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> 
         details["unconfirmed_reasoning"] = [r.get("scenario") for r in non_blocking]
     if bu_scenarios:
         details["both_unsupported"] = bu_scenarios
+    if cat_excluded_scenarios:
+        details["excluded_by_catalog"] = cat_excluded_scenarios
     if soft_notes:
         details["soft_rejections"] = soft_notes
     unique_warnings = list(dict.fromkeys(warnings))
@@ -623,6 +663,7 @@ def evaluate(
     *,
     api_rows=None,
     reference_api_rows=None,
+    excluded_scenarios=None,
     quality=None,
     identity=None,
     trust=None,
@@ -639,7 +680,12 @@ def evaluate(
         "latency": assess_latency(latency),
         "cache": assess_cache(cache),
         "tokens": assess_tokens(tokens),
-        "api": assess_api(api_rows, trust_report=trust, reference_api_rows=reference_api_rows),
+        "api": assess_api(
+            api_rows,
+            trust_report=trust,
+            reference_api_rows=reference_api_rows,
+            excluded_scenarios=excluded_scenarios,
+        ),
         "identity": assess_identity(identity, trust_report=trust),
         "quality": assess_quality(quality, trust_report=trust),
     }

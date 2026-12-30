@@ -449,11 +449,13 @@ def test_claude_55_56_chat_catalog_and_ui_target_case_filtering(tmp_path):
         assert not native_alloc["run"]
         assert native_alloc["skip"]["text.json"] == "excluded/native_chat"
 
-        # Gateway chat skips all 7 forced scenarios, keeps auto/no_tool/dialogue/reasoning_off
+        # Gateway chat skips all 7 forced scenarios + reasoning_off, keeps auto/no_tool/dialogue/reasoning
         gw_alloc = cat.allocation(core.Target("g", "chat", model_id, gateway_chat=True), ext)[0]
         for forced_case in ("tool.json", "tool.sse", "required.json", "parallel.json", "parallel.sse", "refs.json", "refs.sse"):
             assert gw_alloc["skip"][forced_case] == "excluded/forced"
-        assert {"text.json", "text.sse", "auto.json", "no_tool.json", "dialogue.json", "reasoning_off.json"} <= set(gw_alloc["run"])
+        assert gw_alloc["skip"]["reasoning_off.json"] == "excluded/reasoning_off"
+        assert gw_alloc["skip"]["reasoning_off.sse"] == "excluded/reasoning_off"
+        assert {"text.json", "text.sse", "auto.json", "no_tool.json", "dialogue.json", "reasoning.json"} <= set(gw_alloc["run"])
 
     # Prefix-stripped filtering via filter_cases_for_model replaces excluded forced tools with auto.json
     filtered_default = ui_server.filter_cases_for_model(
