@@ -32,6 +32,12 @@ _SOFT_REJECTION_SCENARIOS = {"reject_limit.json"}
 _SOFT_REJECTION_REASONS = {"expected_rejection", "invalid_error", "unrelated_rejection"}
 
 DEFAULT_MAX_BASE_OVERHEAD = 100
+DEFAULT_SMALL_OUTPUT_EXCESS_TOKENS = 20
+DEFAULT_SMALL_OUTPUT_EXCESS_PCT = 15.0
+DEFAULT_REF_TOKEN_WARN_ABS = 20
+DEFAULT_REF_TOKEN_WARN_PCT = 10.0
+DEFAULT_REF_TOKEN_CRIT_ABS = 50
+DEFAULT_REF_TOKEN_CRIT_PCT = 25.0
 DEFAULT_OR_DEGRADATION_PCT = 70.0
 DEFAULT_OR_MIN_DELTA_MS = 500.0
 DEFAULT_OR_MIN_SAMPLES = 3
@@ -64,7 +70,7 @@ def _dim(status: str, reason: str, details: dict | None = None) -> dict:
     return {"status": status, "reason": reason, "details": details or {}}
 
 
-def assess_api(api_rows=None, *, trust_report=None) -> dict:
+def assess_api(api_rows=None, *, trust_report=None, reference_api_rows=None) -> dict:
     """Evaluate Layer 1 API compatibility / SSE results into OK / WARNING / CRITICAL / INCONCLUSIVE."""
     if trust_report:
         api_checks = trust_report.get("api_checks") or {}
@@ -90,15 +96,34 @@ def assess_api(api_rows=None, *, trust_report=None) -> dict:
             and r.get("reason") in _SOFT_REJECTION_REASONS
         )
 
+    ref_failed_scenarios = {
+        r.get("scenario")
+        for r in (reference_api_rows or ())
+        if r.get("scenario") and r.get("status") == "FAIL" and not _is_soft_rejection(r)
+    }
+
+    def _is_both_unsupported(r):
+        return (
+            bool(ref_failed_scenarios)
+            and r.get("status") == "FAIL"
+            and not _is_soft_rejection(r)
+            and r.get("scenario") in ref_failed_scenarios
+        )
+
     soft_rejections = [r for r in rows if _is_soft_rejection(r)]
-    failed = [r for r in rows if r.get("status") == "FAIL" and not _is_soft_rejection(r)]
+    both_unsupported = [r for r in rows if _is_both_unsupported(r)]
+    bu_scenarios = [r.get("scenario") for r in both_unsupported if r.get("scenario")]
+    failed = [
+        r
+        for r in rows
+        if r.get("status") == "FAIL" and not _is_soft_rejection(r) and not _is_both_unsupported(r)
+    ]
     if failed:
         first_reason = failed[0].get("reason") or "api_failed"
-        return _dim(
-            CRITICAL,
-            first_reason,
-            {"failed_scenarios": [r.get("scenario") for r in failed]},
-        )
+        fail_details = {"failed_scenarios": [r.get("scenario") for r in failed]}
+        if bu_scenarios:
+            fail_details["both_unsupported"] = bu_scenarios
+        return _dim(CRITICAL, first_reason, fail_details)
 
     non_blocking = [
         r
@@ -118,25 +143,35 @@ def assess_api(api_rows=None, *, trust_report=None) -> dict:
     passed = [r for r in rows if r.get("status") == "PASS"]
     if incomplete:
         reasons = [r.get("reason") for r in incomplete if r.get("reason")]
+        inc_details = {"incomplete_scenarios": [r.get("scenario") for r in incomplete], "passed": len(passed)}
+        if bu_scenarios:
+            inc_details["both_unsupported"] = bu_scenarios
         return _dim(
             INCONCLUSIVE,
             reasons[0] if reasons else "incomplete_api",
-            {"incomplete_scenarios": [r.get("scenario") for r in incomplete], "passed": len(passed)},
+            inc_details,
         )
+    soft_notes = [f"reject_limit:{r.get('reason')}" for r in soft_rejections]
     if not passed:
-        if soft_rejections:
-            return _dim(
-                WARNING,
-                f"reject_limit:{soft_rejections[0].get('reason')}",
-                {"warnings": [f"reject_limit:{r.get('reason')}" for r in soft_rejections], "passed": 0},
-            )
         if non_blocking:
             reasons = [r.get("reason") for r in non_blocking if r.get("reason")]
+            nb_details = {"incomplete_scenarios": [r.get("scenario") for r in non_blocking], "passed": 0}
+            if bu_scenarios:
+                nb_details["both_unsupported"] = bu_scenarios
+            if soft_notes:
+                nb_details["soft_rejections"] = soft_notes
             return _dim(
                 INCONCLUSIVE,
                 reasons[0] if reasons else "missing_reasoning_evidence",
-                {"incomplete_scenarios": [r.get("scenario") for r in non_blocking], "passed": 0},
+                nb_details,
             )
+        if bu_scenarios:
+            bu_details = {"both_unsupported": bu_scenarios, "passed": 0}
+            if soft_notes:
+                bu_details["soft_rejections"] = soft_notes
+            return _dim(INCONCLUSIVE, "both_unsupported", bu_details)
+        if soft_notes:
+            return _dim(INCONCLUSIVE, "reject_limit_only", {"soft_rejections": soft_notes, "passed": 0})
         return _dim(INCONCLUSIVE, "no_executed_scenarios")
 
     warnings = []
@@ -147,11 +182,13 @@ def assess_api(api_rows=None, *, trust_report=None) -> dict:
             warnings.append("tool_input_missing")
         if r.get("stream_adjustments"):
             warnings.append("litellm_stream_adjustments")
-    for r in soft_rejections:
-        warnings.append(f"reject_limit:{r.get('reason')}")
     details = {"passed": len(passed)}
     if non_blocking:
         details["unconfirmed_reasoning"] = [r.get("scenario") for r in non_blocking]
+    if bu_scenarios:
+        details["both_unsupported"] = bu_scenarios
+    if soft_notes:
+        details["soft_rejections"] = soft_notes
     unique_warnings = list(dict.fromkeys(warnings))
     if unique_warnings:
         return _dim(WARNING, unique_warnings[0], {**details, "warnings": unique_warnings})
@@ -343,13 +380,71 @@ def assess_cache(cache_data=None) -> dict:
     return _dim(INCONCLUSIVE, "no_data")
 
 
+def _assess_tokens_vs_reference(ref_cmp: dict, extra: dict) -> dict | None:
+    """Fallback comparison of candidate reported tokens against a reference provider when no tokenizer exists."""
+    if not isinstance(ref_cmp, dict):
+        return None
+    sides = {}
+    verdicts = []
+    for side, cand_key, ref_key in (
+        ("input", "cand_input", "ref_input"),
+        ("output", "cand_output", "ref_output"),
+    ):
+        cand = ref_cmp.get(cand_key)
+        ref = ref_cmp.get(ref_key)
+        if type(cand) is not int or type(ref) is not int or ref <= 0 or cand < 0:
+            continue
+        delta = cand - ref
+        pct = round(delta / ref * 100.0, 1)
+        warn_lim = max(DEFAULT_REF_TOKEN_WARN_ABS, int((ref * DEFAULT_REF_TOKEN_WARN_PCT + 99) // 100))
+        crit_lim = max(DEFAULT_REF_TOKEN_CRIT_ABS, int((ref * DEFAULT_REF_TOKEN_CRIT_PCT + 99) // 100))
+        under_lim = max(DEFAULT_REF_TOKEN_WARN_ABS, int((ref * 15.0 + 99) // 100))
+        if delta > crit_lim:
+            verdict_side = "critical"
+        elif delta > warn_lim:
+            verdict_side = "warning"
+        elif delta < -under_lim:
+            verdict_side = "inconsistent"
+        else:
+            verdict_side = "ok"
+        sides[side] = {
+            "candidate": cand,
+            "reference": ref,
+            "delta": delta,
+            "pct": pct,
+            "status": verdict_side,
+        }
+        verdicts.append(verdict_side)
+
+    if not verdicts:
+        return None
+
+    details = {
+        **extra,
+        "reference_comparison": {
+            "scenario": ref_cmp.get("scenario"),
+            "reference_provider": ref_cmp.get("reference_provider"),
+            **sides,
+        },
+    }
+    if "critical" in verdicts:
+        return _dim(CRITICAL, "suspected_excess_vs_reference", details)
+    if "warning" in verdicts:
+        return _dim(WARNING, "token_excess_vs_reference", details)
+    if "inconsistent" in verdicts:
+        return _dim(WARNING, "inconsistent_vs_reference", details)
+    return _dim(OK, "ok_vs_reference", details)
+
+
 def assess_tokens(tokens_data=None, *, max_base_overhead: int = DEFAULT_MAX_BASE_OVERHEAD) -> dict:
     """Evaluate Layer 4 Token usage into OK / WARNING / CRITICAL / INCONCLUSIVE."""
     if not tokens_data:
         return _dim(INCONCLUSIVE, "no_data")
     usage_status = tokens_data.get("usage_status")
     usage_warning = tokens_data.get("usage_warning")
-    signals = {tokens_data.get("input_signal"), tokens_data.get("output_signal")}
+    input_signal = tokens_data.get("input_signal")
+    output_signal = tokens_data.get("output_signal")
+    signals = {input_signal, output_signal}
 
     base_overhead = tokens_data.get("base_overhead")
     if base_overhead is None:
@@ -360,7 +455,34 @@ def assess_tokens(tokens_data=None, *, max_base_overhead: int = DEFAULT_MAX_BASE
     limit = tokens_data.get("max_base_overhead", max_base_overhead)
     extra = {"base_overhead": base_overhead} if base_overhead is not None else {}
 
-    if "suspected_excess" in signals:
+    if input_signal == "suspected_excess":
+        return _dim(CRITICAL, "suspected_excess", extra)
+    if output_signal == "suspected_excess":
+        output_checks = [
+            c
+            for c in (tokens_data.get("output_checks") or ())
+            if isinstance(c, dict) and c.get("excess")
+        ]
+        max_small_delta = tokens_data.get("max_small_output_delta", DEFAULT_SMALL_OUTPUT_EXCESS_TOKENS)
+        max_small_pct = tokens_data.get("max_small_output_pct", DEFAULT_SMALL_OUTPUT_EXCESS_PCT)
+        if output_checks and all(
+            type(c.get("delta")) is int and type(c.get("local")) is int and c["local"] > 0
+            for c in output_checks
+        ):
+            max_delta = max(c["delta"] for c in output_checks)
+            max_pct = max(c["delta"] / c["local"] * 100.0 for c in output_checks)
+            if max_delta <= max_small_delta and max_pct <= max_small_pct:
+                return _dim(
+                    WARNING,
+                    "small_output_excess",
+                    {
+                        **extra,
+                        "max_output_delta": max_delta,
+                        "max_output_pct": round(max_pct, 1),
+                        "max_small_output_delta": max_small_delta,
+                        "max_small_output_pct": max_small_pct,
+                    },
+                )
         return _dim(CRITICAL, "suspected_excess", extra)
     if usage_status == "invalid":
         return _dim(CRITICAL, "invalid_usage", extra)
@@ -379,6 +501,11 @@ def assess_tokens(tokens_data=None, *, max_base_overhead: int = DEFAULT_MAX_BASE
     if tokens_data.get("has_tokenizer") is False or (
         usage_status == "ok" and signals <= {None, "unknown"}
     ):
+        ref_cmp = tokens_data.get("reference_comparison")
+        if ref_cmp:
+            ref_res = _assess_tokens_vs_reference(ref_cmp, extra)
+            if ref_res is not None:
+                return ref_res
         return _dim(INCONCLUSIVE, "no_tokenizer", extra)
     return _dim(INCONCLUSIVE, "no_data", extra)
 
@@ -495,6 +622,7 @@ def _trust_inconclusive_reason(trust_report: dict) -> str:
 def evaluate(
     *,
     api_rows=None,
+    reference_api_rows=None,
     quality=None,
     identity=None,
     trust=None,
@@ -511,7 +639,7 @@ def evaluate(
         "latency": assess_latency(latency),
         "cache": assess_cache(cache),
         "tokens": assess_tokens(tokens),
-        "api": assess_api(api_rows, trust_report=trust),
+        "api": assess_api(api_rows, trust_report=trust, reference_api_rows=reference_api_rows),
         "identity": assess_identity(identity, trust_report=trust),
         "quality": assess_quality(quality, trust_report=trust),
     }

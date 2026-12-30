@@ -61,9 +61,16 @@
     unavailable: "провайдер недоступен (5xx/сеть)",
     stale: "данные устарели",
     hosting_conflict: "конфликт площадки",
-    "reject_limit:expected_rejection": "мягкое замечание reject_limit",
-    "reject_limit:unrelated_rejection": "мягкое замечание reject_limit",
-    "reject_limit:invalid_error": "мягкое замечание reject_limit",
+    "reject_limit:expected_rejection": "инфо-замечание reject_limit",
+    "reject_limit:unrelated_rejection": "инфо-замечание reject_limit",
+    "reject_limit:invalid_error": "инфо-замечание reject_limit",
+    reject_limit_only: "проверен только reject_limit",
+    small_output_excess: "небольшая дельта токенов на выходе",
+    ok_vs_reference: "токены в норме (по эталону)",
+    token_excess_vs_reference: "завышение токенов относительно эталона",
+    suspected_excess_vs_reference: "сильная накрутка токенов относительно эталона",
+    inconsistent_vs_reference: "аномально мало токенов относительно эталона",
+    both_unsupported: "не поддерживается моделью / эталоном",
   };
 
   function humanReason(code) {
@@ -528,12 +535,35 @@
       if (meta.input_signal || meta.output_signal) {
         rows.push(kvRow("Сигналы (in / out)", `${meta.input_signal || "-"} / ${meta.output_signal || "-"}`));
       }
+      if (details.reference_comparison) {
+        const rc = details.reference_comparison;
+        const parts = [];
+        if (rc.input) {
+          const s = rc.input.delta >= 0 ? "+" : "";
+          parts.push(`вход: ${rc.input.candidate} vs ${rc.input.reference} (${s}${rc.input.delta}, ${s}${rc.input.pct}%)`);
+        }
+        if (rc.output) {
+          const s = rc.output.delta >= 0 ? "+" : "";
+          parts.push(`выход: ${rc.output.candidate} vs ${rc.output.reference} (${s}${rc.output.delta}, ${s}${rc.output.pct}%)`);
+        }
+        const label = `Сравнение с эталоном (${rc.reference_provider || "ref"}, ${rc.scenario || "-"})`;
+        if (parts.length) rows.push(kvRow(label, parts.join(" · ")));
+      }
       if (meta.usage_warning) rows.push(kvRow("Предупреждение usage", meta.usage_warning));
     } else if (dimKey === "api") {
       rows.push(kvRow("Источник", meta.source || "-"));
       if (meta.total_scenarios !== undefined) rows.push(kvRow("Сценариев проверено", String(meta.total_scenarios)));
       if (details.failed_scenarios && details.failed_scenarios.length) {
         rows.push(kvRow("Упавшие сценарии", details.failed_scenarios.join(", ")));
+      }
+      if (details.both_unsupported && details.both_unsupported.length) {
+        const refSuffix = meta.reference_provider ? ` (${meta.reference_provider})` : "";
+        rows.push(
+          kvRow(`Не поддерживается эталоном${refSuffix} (OK)`, details.both_unsupported.join(", "))
+        );
+      }
+      if (details.soft_rejections && details.soft_rejections.length) {
+        rows.push(kvRow("Замечание reject_limit (OK)", details.soft_rejections.join(", ")));
       }
       if (details.warnings && details.warnings.length) {
         rows.push(kvRow("Предупреждения", details.warnings.join(", ")));

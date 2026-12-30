@@ -436,3 +436,60 @@ def test_canonical_detector_strips_gateway_prefix_without_mutating_inner():
     assert wrapped.supports("anthropic/claude-sonnet-4-6") is True
     assert wrapped.bank_model("anthropic/claude-sonnet-4-6") == "claude-sonnet-4.6"
     assert wrapped.analyze(["a", "b", "c"], tag="t1", model="anthropic/claude-sonnet-4-6")["model"] == "claude-sonnet-4.6"
+
+
+def test_claude_55_56_chat_catalog_and_ui_target_case_filtering(tmp_path):
+    from kya import catalog, core, extended
+
+    cat = catalog.load_catalog()
+    ext = extended.profile("extended")
+    for model_id in ("claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6"):
+        # Native chat without gateway_chat skips all as excluded/native_chat
+        native_alloc = cat.allocation(core.Target("n", "chat", model_id, gateway_chat=False), ext)[0]
+        assert not native_alloc["run"]
+        assert native_alloc["skip"]["text.json"] == "excluded/native_chat"
+
+        # Gateway chat skips all 7 forced scenarios, keeps auto/no_tool/dialogue/reasoning_off
+        gw_alloc = cat.allocation(core.Target("g", "chat", model_id, gateway_chat=True), ext)[0]
+        for forced_case in ("tool.json", "tool.sse", "required.json", "parallel.json", "parallel.sse", "refs.json", "refs.sse"):
+            assert gw_alloc["skip"][forced_case] == "excluded/forced"
+        assert {"text.json", "text.sse", "auto.json", "no_tool.json", "dialogue.json", "reasoning_off.json"} <= set(gw_alloc["run"])
+
+    # Prefix-stripped filtering via filter_cases_for_model replaces excluded forced tools with auto.json
+    filtered_default = ui_server.filter_cases_for_model(
+        "anthropic/claude-sonnet-5-6", "chat", ["text.json", "text.sse", "tool.json", "tool.sse"]
+    )
+    assert filtered_default == ["text.json", "text.sse", "auto.json"]
+
+    # Models supporting forced tools keep default_cases intact
+    assert ui_server.filter_cases_for_model(
+        "openai/gpt-5.4", "chat", ["text.json", "text.sse", "tool.json", "tool.sse"]
+    ) == ["text.json", "text.sse", "tool.json", "tool.sse"]
+
+    # End-to-end add_targets applies catalog filtering for prefixed Claude 5.6 when cases omitted,
+    # and respects explicit cases override when provided.
+    svc_db = tmp_path / "svc.sqlite"
+    host = ui_server.UIHost(service_db=svc_db, ui_config=_sample_ui_config(), live_mode=False)
+    res = host.add_targets(
+        {
+            "provider": "requesty",
+            "models": ["anthropic/claude-sonnet-5-6"],
+            "api": "chat",
+            "revision": 0,
+        }
+    )
+    added_row = res["settings"]["settings"]["targets"][0]
+    assert added_row["cases"] == ["text.json", "text.sse", "auto.json"]
+
+    res2 = host.add_targets(
+        {
+            "provider": "requesty",
+            "models": ["anthropic/claude-opus-5-6"],
+            "api": "chat",
+            "cases": ["text.json", "tool.json"],
+            "revision": 1,
+        }
+    )
+    explicit_row = res2["settings"]["settings"]["targets"][1]
+    assert explicit_row["cases"] == ["text.json", "tool.json"]
+

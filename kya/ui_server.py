@@ -25,7 +25,7 @@ from socketserver import ThreadingMixIn
 from urllib.parse import parse_qsl, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from . import baseline, cadence, contract, extended, fingerprint, openrouter_latency, service_http, ui_data
+from . import baseline, cadence, catalog, contract, extended, fingerprint, openrouter_latency, service_http, ui_data
 from .common import label, parse_json
 from .monitor_store import connect
 from .service import Service
@@ -53,6 +53,58 @@ _URL_RE = re.compile(r"^https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._~-
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _PROVIDER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 _KEY_RE = re.compile(r"^[!-~]{1,4096}$")
+
+
+def filter_cases_for_model(
+    model_id: str,
+    api: str,
+    cases: list[str],
+    *,
+    aliases: dict[str, str] | None = None,
+    catalog_obj: catalog.Catalog | None = None,
+) -> list[str]:
+    """Filter API scenarios against `models.json` using the canonical model ID.
+
+    Removes scenarios explicitly marked `excluded/*` for `(canonical_model, api)` (treating
+    Chat API targets as gateways via `gateway_chat=True`). When forced tool scenarios are
+    excluded (`excluded/forced`) while non-forced tool calling is supported, appends
+    `auto.json` if not already present so tool calling is still covered.
+    """
+    cat = catalog_obj or catalog.load_catalog()
+    canon = ui_data.canonical_model(model_id, aliases=aliases)
+    rule = next((row for row in cat.entries if row.id == canon and row.api == api), None)
+    if rule is None and canon != model_id:
+        rule = next((row for row in cat.entries if row.id == model_id and row.api == api), None)
+    if rule is None:
+        return list(cases)
+
+    by_name = {c.name: c for c in extended.profile("extended")}
+    gateway_chat = api == "chat"
+    kept: list[str] = []
+    dropped_forced = False
+    for name in cases:
+        case = by_name.get(name)
+        if case is None:
+            kept.append(name)
+            continue
+        reason = rule.skip_reason(case, gateway_chat=gateway_chat)
+        if reason and reason.startswith("excluded/"):
+            if reason == "excluded/forced":
+                dropped_forced = True
+            continue
+        kept.append(name)
+
+    if (
+        dropped_forced
+        and "auto.json" not in kept
+        and "no_tool.json" not in kept
+        and {"tools", "choice"} <= rule.check
+        and "auto.json" in by_name
+        and not (rule.skip_reason(by_name["auto.json"], gateway_chat=gateway_chat) or "").startswith("excluded/")
+    ):
+        kept.append("auto.json")
+
+    return kept or list(cases)
 
 
 def load_env_file(path: Path | str | None) -> dict[str, str]:
@@ -586,7 +638,8 @@ class UIHost:
         api = payload.get("api") or pinfo["apis"][0]
         if api not in contract.APIS:
             raise ValueError("invalid api")
-        cases = payload.get("cases") or pinfo["default_cases"]
+        explicit_cases = payload.get("cases")
+        cases = explicit_cases or pinfo["default_cases"]
         if not isinstance(cases, list) or not cases:
             raise ValueError("invalid cases")
         revision = payload.get("revision")
@@ -625,6 +678,16 @@ class UIHost:
                 tid = _make_target_id(provider, model_id, api, existing_ids)
                 existing_ids.add(tid)
                 existing_keys.add((provider, model_id, api))
+                model_cases = (
+                    list(cases)
+                    if explicit_cases
+                    else filter_cases_for_model(
+                        model_id,
+                        api,
+                        cases,
+                        aliases=self.ui_config.get("model_aliases"),
+                    )
+                )
                 row = {
                     "id": tid,
                     "provider": provider,
@@ -635,7 +698,7 @@ class UIHost:
                     "weekly_hour": 4,
                     "weekday": 0,
                     "daily_case": "text.sse",
-                    "cases": list(cases),
+                    "cases": model_cases,
                     "daily_usd": rates["daily_usd"],
                     "api_usd": rates["api_usd"],
                     "quality_usd": rates["quality_usd"],

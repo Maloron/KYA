@@ -153,7 +153,7 @@ def test_missing_reasoning_evidence_preserves_warnings_and_stays_inconclusive_al
         ("INCONCLUSIVE", "unrelated_rejection"),
     ],
 )
-def test_reject_limit_maps_to_warning_not_critical_or_grey(status, reason):
+def test_reject_limit_maps_to_info_note_and_keeps_ok(status, reason):
     res = verdict.evaluate(
         api_rows=[
             {"scenario": "text.json", "status": "PASS"},
@@ -161,9 +161,15 @@ def test_reject_limit_maps_to_warning_not_critical_or_grey(status, reason):
             {"scenario": "reject_limit.json", "status": status, "reason": reason},
         ],
     )
-    assert res["dimensions"]["api"]["status"] == verdict.WARNING
-    assert res["dimensions"]["api"]["reason"] == f"reject_limit:{reason}"
-    assert res["overall"] == verdict.WARNING
+    assert res["dimensions"]["api"]["status"] == verdict.OK
+    assert res["dimensions"]["api"]["reason"] == "passed"
+    assert res["dimensions"]["api"]["details"]["soft_rejections"] == [f"reject_limit:{reason}"]
+    assert res["overall"] == verdict.OK
+
+    # When ONLY reject_limit ran and nothing passed -> INCONCLUSIVE (never false OK)
+    only_rl = verdict.assess_api([{"scenario": "reject_limit.json", "status": status, "reason": reason}])
+    assert only_rl["status"] == verdict.INCONCLUSIVE
+    assert only_rl["reason"] == "reject_limit_only"
 
     # Real failure on another scenario still produces CRITICAL
     real_fail = verdict.evaluate(
@@ -337,3 +343,182 @@ def test_openrouter_latency_parser_cache_and_verdict_70pct_rule():
     # Hard SLA breach still overrides to CRITICAL
     sla = verdict.assess_latency({**bench, **med, "sla_breach": True})
     assert sla["status"] == verdict.CRITICAL and sla["reason"] == "sla_breach"
+
+
+def test_assess_api_both_unsupported_does_not_turn_candidate_critical():
+    ref_rows = [
+        {"scenario": "text.json", "status": "PASS"},
+        {"scenario": "auto.json", "status": "PASS"},
+        {"scenario": "dialogue.json", "status": "PASS"},
+        {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+        {"scenario": "required.json", "status": "FAIL", "reason": "http_status"},
+    ]
+    # Candidate fails ONLY on the same forced scenarios as reference -> OK + informational both_unsupported
+    cand_clean = [
+        {"scenario": "text.json", "status": "PASS"},
+        {"scenario": "auto.json", "status": "PASS"},
+        {"scenario": "dialogue.json", "status": "PASS"},
+        {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+        {"scenario": "required.json", "status": "FAIL", "reason": "http_status"},
+    ]
+    res = verdict.evaluate(api_rows=cand_clean, reference_api_rows=ref_rows)
+    assert res["dimensions"]["api"]["status"] == verdict.OK
+    assert res["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
+    assert res["overall"] == verdict.OK
+
+    # Candidate ALSO fails dialogue.json (which passed on reference) -> CRITICAL with only real failure
+    cand_broken = [
+        {"scenario": "text.json", "status": "PASS"},
+        {"scenario": "dialogue.json", "status": "FAIL", "reason": "wrong_history_answer"},
+        {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+        {"scenario": "required.json", "status": "FAIL", "reason": "http_status"},
+    ]
+    res_broken = verdict.evaluate(api_rows=cand_broken, reference_api_rows=ref_rows)
+    assert res_broken["dimensions"]["api"]["status"] == verdict.CRITICAL
+    assert res_broken["dimensions"]["api"]["reason"] == "wrong_history_answer"
+    assert res_broken["dimensions"]["api"]["details"]["failed_scenarios"] == ["dialogue.json"]
+    assert res_broken["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
+
+    # If NOTHING passed and only both_unsupported failed -> INCONCLUSIVE (never false OK)
+    cand_only_bu = [
+        {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+    ]
+    res_inc = verdict.assess_api(cand_only_bu, reference_api_rows=ref_rows)
+    assert res_inc["status"] == verdict.INCONCLUSIVE
+    assert res_inc["reason"] == "both_unsupported"
+
+
+def test_small_output_excess_softens_to_warning_while_large_and_input_stay_critical():
+    # LinkModel live case: local 159, reported 168 (+9, 5.7%) -> WARNING (small_output_excess)
+    small = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "input_signal": "no_excess",
+            "output_signal": "suspected_excess",
+            "output_checks": [
+                {"stage": "short", "reported": 168, "local": 159, "delta": 9, "tolerance": 8, "excess": True},
+                {"stage": "medium", "reported": 168, "local": 159, "delta": 9, "tolerance": 8, "excess": True},
+                {"stage": "long", "reported": 168, "local": 159, "delta": 9, "tolerance": 8, "excess": True},
+            ],
+        }
+    )
+    assert small["status"] == verdict.WARNING
+    assert small["reason"] == "small_output_excess"
+    assert small["details"]["max_output_delta"] == 9
+    assert small["details"]["max_output_pct"] == 5.7
+
+    # Large output inflation (+81 tokens / 50.9%) -> still CRITICAL
+    large = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "input_signal": "no_excess",
+            "output_signal": "suspected_excess",
+            "output_checks": [
+                {"stage": "short", "reported": 240, "local": 159, "delta": 81, "tolerance": 8, "excess": True},
+                {"stage": "medium", "reported": 240, "local": 159, "delta": 81, "tolerance": 8, "excess": True},
+            ],
+        }
+    )
+    assert large["status"] == verdict.CRITICAL
+    assert large["reason"] == "suspected_excess"
+
+    # High relative excess on a tiny output (+10 on local 20 = 50% > 15%) -> still CRITICAL
+    tiny_pct = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "input_signal": "no_excess",
+            "output_signal": "suspected_excess",
+            "output_checks": [
+                {"stage": "short", "reported": 30, "local": 20, "delta": 10, "tolerance": 8, "excess": True},
+                {"stage": "medium", "reported": 30, "local": 20, "delta": 10, "tolerance": 8, "excess": True},
+            ],
+        }
+    )
+    assert tiny_pct["status"] == verdict.CRITICAL
+
+    # Input suspected_excess is NEVER softened even if output delta is small
+    inp_crit = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "input_signal": "suspected_excess",
+            "output_signal": "suspected_excess",
+            "output_checks": [
+                {"stage": "short", "reported": 168, "local": 159, "delta": 9, "tolerance": 8, "excess": True},
+            ],
+        }
+    )
+    assert inp_crit["status"] == verdict.CRITICAL
+    assert inp_crit["reason"] == "suspected_excess"
+
+
+def test_tokens_reference_comparison_fallback_when_no_tokenizer():
+    # Within tolerance vs reference -> OK (ok_vs_reference)
+    ok_res = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "has_tokenizer": False,
+            "reference_comparison": {
+                "scenario": "speed.sse",
+                "reference_provider": "requesty",
+                "cand_input": 42,
+                "ref_input": 40,
+                "cand_output": 164,
+                "ref_output": 160,
+            },
+        }
+    )
+    assert ok_res["status"] == verdict.OK
+    assert ok_res["reason"] == "ok_vs_reference"
+    assert ok_res["details"]["reference_comparison"]["input"]["delta"] == 2
+
+    # Moderate excess (+18% on 2000 input tokens = +360 -> > 200 warn, <= 500 crit) -> WARNING
+    warn_res = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "has_tokenizer": False,
+            "reference_comparison": {
+                "scenario": "cache.sse",
+                "reference_provider": "requesty",
+                "cand_input": 2360,
+                "ref_input": 2000,
+            },
+        }
+    )
+    assert warn_res["status"] == verdict.WARNING
+    assert warn_res["reason"] == "token_excess_vs_reference"
+
+    # Heavy inflation (+40% on 2000 input tokens = +800 > 500 crit) -> CRITICAL
+    crit_res = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "has_tokenizer": False,
+            "reference_comparison": {
+                "scenario": "cache.sse",
+                "reference_provider": "requesty",
+                "cand_input": 2800,
+                "ref_input": 2000,
+            },
+        }
+    )
+    assert crit_res["status"] == verdict.CRITICAL
+    assert crit_res["reason"] == "suspected_excess_vs_reference"
+
+    # Local tokenizer result always takes priority over reference_comparison
+    local_wins = verdict.assess_tokens(
+        {
+            "usage_status": "ok",
+            "has_tokenizer": True,
+            "input_signal": "no_excess",
+            "output_signal": "no_excess",
+            "reference_comparison": {
+                "scenario": "speed.sse",
+                "reference_provider": "requesty",
+                "cand_input": 5000,
+                "ref_input": 1000,
+            },
+        }
+    )
+    assert local_wins["status"] == verdict.OK
+    assert local_wins["reason"] == "no_excess"
+
+

@@ -48,6 +48,105 @@ _CACHE_SCENARIOS = {"cache.json", "cache.sse"}
 _TOKEN_SCENARIOS = {"tokens.json", "tokens.sse"}
 _UPTIME_PREFERRED_SCENARIOS = ("text.sse", "text.json")
 _LATENCY_PREFERRED_SCENARIOS = ("speed.sse", "text.sse")
+_REF_TOKEN_SCENARIO_PRIORITY = (
+    "speed.sse",
+    "tokens.sse",
+    "tokens.json",
+    "cache.sse",
+    "cache.json",
+    "usage.json",
+    "text.sse",
+    "text.json",
+)
+
+
+def _extract_reported_tokens_by_scenario(
+    m_targets: list[dict],
+    monitor_cfg_by_id: dict[str, dict],
+) -> dict[tuple[str, int | None], dict]:
+    """Extract comparable reported token counts per `(scenario, prefix_words)` for reference fallback."""
+    out: dict[tuple[str, int | None], dict] = {}
+    for t in m_targets:
+        econ = t.get("latest_economics")
+        if not econ:
+            continue
+        payload = econ.get("payload") or {}
+        rows = [
+            r
+            for r in (payload.get("rows") or [])
+            if isinstance(r, dict) and r.get("success") and r.get("usage_status") == "ok"
+        ]
+        if not rows:
+            continue
+        scen = t.get("scenario") or ""
+        cfg_row = monitor_cfg_by_id.get(t["target"]) or {}
+        prefix_words = cfg_row.get("prefix_words") if scen in _CACHE_SCENARIOS else None
+        if scen in _TOKEN_SCENARIOS:
+            picked = next((r for r in rows if r.get("stage") == "long"), None) or next(
+                (r for r in rows if r.get("stage") == "short"), rows[0]
+            )
+        elif scen in _CACHE_SCENARIOS:
+            picked = next((r for r in rows if r.get("stage") == "first"), rows[0])
+        else:
+            picked = next((r for r in rows if r.get("stage") == "single"), rows[0])
+
+        inp = picked.get("input_tokens")
+        inp_val = inp if type(inp) is int and inp > 0 else None
+        out_raw = picked.get("output_tokens")
+        hidden = picked.get("reasoning_tokens")
+        out_val = (
+            out_raw - hidden
+            if type(out_raw) is int and type(hidden) is int and out_raw >= hidden
+            else None
+        )
+        if inp_val is None and out_val is None:
+            continue
+        key = (scen, prefix_words)
+        at = econ.get("at") or 0
+        prev = out.get(key)
+        if prev is None or at >= prev["at"]:
+            out[key] = {
+                "scenario": scen,
+                "stage": picked.get("stage"),
+                "prefix_words": prefix_words,
+                "input_tokens": inp_val,
+                "output_tokens": out_val,
+                "at": at,
+            }
+    return out
+
+
+def _match_reference_tokens(
+    cand_map: dict[tuple[str, int | None], dict],
+    ref_map: dict[tuple[str, int | None], dict],
+    ref_provider: str,
+) -> dict | None:
+    """Find the highest-priority shared scenario between candidate and reference for token comparison."""
+    shared = set(cand_map) & set(ref_map)
+    if not shared:
+        return None
+
+    def _rank(k: tuple[str, int | None]) -> tuple[int, str, int]:
+        scen, pw = k
+        prio = _REF_TOKEN_SCENARIO_PRIORITY.index(scen) if scen in _REF_TOKEN_SCENARIO_PRIORITY else 99
+        return (prio, scen, pw or 0)
+
+    for key in sorted(shared, key=_rank):
+        c_row = cand_map[key]
+        r_row = ref_map[key]
+        has_in = c_row["input_tokens"] is not None and r_row["input_tokens"] is not None
+        has_out = c_row["output_tokens"] is not None and r_row["output_tokens"] is not None
+        if has_in or has_out:
+            return {
+                "scenario": c_row["scenario"],
+                "stage": c_row["stage"],
+                "reference_provider": ref_provider,
+                "cand_input": c_row["input_tokens"] if has_in else None,
+                "ref_input": r_row["input_tokens"] if has_in else None,
+                "cand_output": c_row["output_tokens"] if has_out else None,
+                "ref_output": r_row["output_tokens"] if has_out else None,
+            }
+    return None
 
 
 def default_thresholds() -> dict:
@@ -777,19 +876,20 @@ def _extract_monitor_signals(
         )
         has_tokenizer = bool(counts.get("kind"))
 
+        output_checks = [c for c in (counts.get("output_checks") or []) if isinstance(c, dict)]
+        input_steps = [c for c in (counts.get("input_steps") or []) if isinstance(c, dict)]
         result["tokens_input"] = {
             "usage_status": usage_status,
             "usage_warning": usage_warning,
             "input_signal": counts.get("input_signal"),
             "output_signal": counts.get("output_signal"),
+            "output_checks": output_checks,
             "reported_short": reported_short,
             "local_short": local_short,
             "base_overhead": base_overhead,
             "has_tokenizer": has_tokenizer,
             "max_base_overhead": thresholds["max_base_overhead"],
         }
-        output_checks = [c for c in (counts.get("output_checks") or []) if isinstance(c, dict)]
-        input_steps = [c for c in (counts.get("input_steps") or []) if isinstance(c, dict)]
         result["tokens_meta"] = {
             "source_target": token_target["target"],
             "scenario": token_target["scenario"],
@@ -807,6 +907,9 @@ def _extract_monitor_signals(
             "at": econ["at"],
         }
 
+    result["reported_tokens_by_scenario"] = _extract_reported_tokens_by_scenario(
+        m_targets, monitor_cfg_by_id
+    )
     return result
 
 
@@ -890,7 +993,9 @@ def _build_pairs(
             )
         buckets[key]["monitor_targets"].append(mtarget)
 
-    pairs = []
+    prepared = []
+    ref_api_by_model_api: dict[tuple[str, str], tuple[int, str, list[dict]]] = {}
+    ref_tokens_by_model_api: dict[tuple[str, str], tuple[int, str, dict[tuple[str, int | None], dict]]] = {}
     for key in sorted(buckets):
         bucket = buckets[key]
         prov, canon, api = key
@@ -918,33 +1023,83 @@ def _build_pairs(
             openrouter_cache=openrouter_cache,
             thresholds=thresholds,
         )
+        pinfo = providers_cfg.get(prov) if isinstance(providers_cfg.get(prov), dict) else {}
+        is_ref = bool(pinfo.get("reference"))
+        if is_ref and svc_sig["api_rows"]:
+            freshness = svc_sig["service_freshness_at"] or 0
+            existing_ref = ref_api_by_model_api.get((canon, api))
+            if existing_ref is None or freshness > existing_ref[0]:
+                ref_api_by_model_api[(canon, api)] = (freshness, prov, svc_sig["api_rows"])
+        if is_ref and mon_sig.get("reported_tokens_by_scenario"):
+            mon_fresh = mon_sig["monitor_freshness_at"] or 0
+            existing_tok = ref_tokens_by_model_api.get((canon, api))
+            if existing_tok is None or mon_fresh > existing_tok[0]:
+                ref_tokens_by_model_api[(canon, api)] = (
+                    mon_fresh,
+                    prov,
+                    mon_sig["reported_tokens_by_scenario"],
+                )
+        prepared.append((key, bucket, svc_tid, svc_sig, or_slug, mon_sig, is_ref))
+
+    pairs = []
+    for key, bucket, svc_tid, svc_sig, or_slug, mon_sig, is_ref in prepared:
+        prov, canon, api = key
+        ref_entry = None if is_ref else ref_api_by_model_api.get((canon, api))
+        ref_api_rows = ref_entry[2] if ref_entry else None
+        ref_provider = ref_entry[1] if ref_entry else None
+
+        tokens_input = dict(mon_sig["tokens_input"]) if mon_sig["tokens_input"] else None
+        if (
+            not is_ref
+            and tokens_input
+            and not tokens_input.get("has_tokenizer")
+            and mon_sig.get("reported_tokens_by_scenario")
+        ):
+            ref_tok_entry = ref_tokens_by_model_api.get((canon, api))
+            if ref_tok_entry:
+                ref_cmp = _match_reference_tokens(
+                    mon_sig["reported_tokens_by_scenario"],
+                    ref_tok_entry[2],
+                    ref_tok_entry[1],
+                )
+                if ref_cmp:
+                    tokens_input["reference_comparison"] = ref_cmp
 
         uptime_input = mon_sig["uptime_input"] or svc_sig["daily_uptime_fallback"]
         eval_res = verdict.evaluate(
             api_rows=svc_sig["api_rows"],
+            reference_api_rows=ref_api_rows,
             quality=svc_sig["quality_input"],
             identity=svc_sig["identity_input"],
             trust=svc_sig["trust"],
             uptime=uptime_input,
             latency=mon_sig["latency_input"],
             cache=mon_sig["cache_input"],
-            tokens=mon_sig["tokens_input"],
+            tokens=tokens_input,
         )
 
         # Attach structured UI display metadata to each dimension without changing status/reason.
         dims = {}
+        api_meta = (
+            {
+                "source": svc_sig["api_source"],
+                "total_scenarios": len(svc_sig["api_rows"] or ()),
+                "capabilities": svc_sig["capabilities"],
+                **(
+                    {"reference_provider": ref_provider}
+                    if ref_provider and eval_res["dimensions"]["api"]["details"].get("both_unsupported")
+                    else {}
+                ),
+            }
+            if svc_sig["api_rows"] is not None
+            else None
+        )
         meta_by_dim = {
             "uptime": mon_sig["uptime_meta"],
             "latency": mon_sig["latency_meta"],
             "cache": mon_sig["cache_meta"],
             "tokens": mon_sig["tokens_meta"],
-            "api": {
-                "source": svc_sig["api_source"],
-                "total_scenarios": len(svc_sig["api_rows"] or ()),
-                "capabilities": svc_sig["capabilities"],
-            }
-            if svc_sig["api_rows"] is not None
-            else None,
+            "api": api_meta,
             "identity": svc_sig["dubias_detail"],
             "quality": svc_sig["quality_detail"],
         }
@@ -953,12 +1108,11 @@ def _build_pairs(
             dim["meta"] = meta_by_dim[name]
             dims[name] = dim
 
-        pinfo = providers_cfg.get(prov) if isinstance(providers_cfg.get(prov), dict) else {}
         pairs.append(
             {
                 "pair_id": _pair_id(prov, canon, api),
                 "provider": prov,
-                "is_reference": bool(pinfo.get("reference")),
+                "is_reference": is_ref,
                 "model": bucket["model"],
                 "canonical_model": canon,
                 "openrouter_model": or_slug,

@@ -671,3 +671,294 @@ def test_explicit_monitor_binding_and_compare_warnings(tmp_path):
     assert "different_api:chat_vs_responses" in cmp_res["warnings"]
     assert "daily_only_source" in cmp_res["warnings"]
     assert cmp_res["comparison"]["both_supported"] == ["streaming"]
+
+
+def test_build_matrix_excludes_both_unsupported_for_candidates_against_reference(tmp_path):
+    svc_db = _create_service_db(
+        tmp_path / "svc_bu.sqlite",
+        targets=[
+            {"id": "req-s56", "provider": "requesty", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "enabled": True},
+            {"id": "clean-s56", "provider": "linkmodel", "model": "claude-sonnet-5-6", "api": "chat", "enabled": True},
+            {"id": "rout-s56", "provider": "routapi", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "enabled": True},
+        ],
+        jobs=[
+            {
+                "id": 1,
+                "target": "req-s56",
+                "provider": "requesty",
+                "model": "anthropic/claude-sonnet-5-6",
+                "api": "chat",
+                "kind": "weekly",
+                "status": "PASS",
+                "result": {
+                    "mode": "adapter",
+                    "calls": 5,
+                    "status": "PASS",
+                    "elapsed_ms": 500.0,
+                    "steps": [
+                        {
+                            "kind": "api",
+                            "status": "PASS",
+                            "rows": [
+                                {"scenario": "text.json", "status": "PASS"},
+                                {"scenario": "auto.json", "status": "PASS"},
+                                {"scenario": "dialogue.json", "status": "PASS"},
+                                {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+                                {"scenario": "required.json", "status": "FAIL", "reason": "http_status"},
+                            ],
+                        },
+                        {"kind": "quality", "status": "SKIPPED"},
+                        {"kind": "dubias", "status": "NO_COVERAGE"},
+                    ],
+                },
+            },
+            {
+                "id": 2,
+                "target": "clean-s56",
+                "provider": "linkmodel",
+                "model": "claude-sonnet-5-6",
+                "api": "chat",
+                "kind": "weekly",
+                "status": "PASS",
+                "result": {
+                    "mode": "adapter",
+                    "calls": 5,
+                    "status": "PASS",
+                    "elapsed_ms": 500.0,
+                    "steps": [
+                        {
+                            "kind": "api",
+                            "status": "PASS",
+                            "rows": [
+                                {"scenario": "text.json", "status": "PASS"},
+                                {"scenario": "auto.json", "status": "PASS"},
+                                {"scenario": "dialogue.json", "status": "PASS"},
+                                {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+                                {"scenario": "required.json", "status": "FAIL", "reason": "http_status"},
+                            ],
+                        },
+                        {"kind": "quality", "status": "SKIPPED"},
+                        {"kind": "dubias", "status": "NO_COVERAGE"},
+                    ],
+                },
+            },
+            {
+                "id": 3,
+                "target": "rout-s56",
+                "provider": "routapi",
+                "model": "anthropic/claude-sonnet-5-6",
+                "api": "chat",
+                "kind": "weekly",
+                "status": "PASS",
+                "result": {
+                    "mode": "adapter",
+                    "calls": 5,
+                    "status": "PASS",
+                    "elapsed_ms": 500.0,
+                    "steps": [
+                        {
+                            "kind": "api",
+                            "status": "PASS",
+                            "rows": [
+                                {"scenario": "text.json", "status": "PASS"},
+                                {"scenario": "auto.json", "status": "PASS"},
+                                {"scenario": "dialogue.json", "status": "FAIL", "reason": "invalid_dialogue_code"},
+                                {"scenario": "tool.json", "status": "FAIL", "reason": "http_status"},
+                                {"scenario": "required.json", "status": "FAIL", "reason": "http_status"},
+                            ],
+                        },
+                        {"kind": "quality", "status": "SKIPPED"},
+                        {"kind": "dubias", "status": "NO_COVERAGE"},
+                    ],
+                },
+            },
+        ],
+    )
+    ui_config = {
+        "providers": {
+            "requesty": {"reference": True},
+            "linkmodel": {"reference": False},
+            "routapi": {"reference": False},
+        }
+    }
+
+    matrix = ui_data.build_matrix(service_db=svc_db, ui_config=ui_config)
+    by_prov = {p["provider"]: p for p in matrix["pairs"]}
+
+    # Clean candidate (same forced failures as reference) -> OK + both_unsupported noted
+    assert by_prov["linkmodel"]["overall"] == "OK"
+    assert by_prov["linkmodel"]["dimensions"]["api"]["status"] == "OK"
+    assert by_prov["linkmodel"]["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
+    assert by_prov["linkmodel"]["dimensions"]["api"]["meta"]["reference_provider"] == "requesty"
+
+    # Broken candidate (also fails dialogue.json) -> CRITICAL with only dialogue.json in failed_scenarios
+    assert by_prov["routapi"]["overall"] == "CRITICAL"
+    assert by_prov["routapi"]["dimensions"]["api"]["reason"] == "invalid_dialogue_code"
+    assert by_prov["routapi"]["dimensions"]["api"]["details"]["failed_scenarios"] == ["dialogue.json"]
+    assert by_prov["routapi"]["dimensions"]["api"]["details"]["both_unsupported"] == ["tool.json", "required.json"]
+
+
+def test_build_matrix_small_output_excess_and_reference_token_fallback(tmp_path):
+    svc_db = _create_service_db(
+        tmp_path / "svc_tok.sqlite",
+        targets=[
+            {"id": "lm-luna", "provider": "linkmodel", "model": "gpt-5.6-luna", "api": "chat", "enabled": True},
+            {"id": "req-s56", "provider": "requesty", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "enabled": True},
+            {"id": "lm-s56", "provider": "linkmodel", "model": "claude-sonnet-5-6", "api": "chat", "enabled": True},
+            {"id": "rout-s56", "provider": "routapi", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "enabled": True},
+        ],
+        jobs=[
+            {
+                "id": i + 1,
+                "target": tid,
+                "provider": prov,
+                "model": mod,
+                "api": "chat",
+                "kind": "weekly",
+                "status": "PASS",
+                "result": {
+                    "mode": "adapter",
+                    "calls": 2,
+                    "status": "PASS",
+                    "elapsed_ms": 200.0,
+                    "steps": [
+                        {
+                            "kind": "api",
+                            "status": "PASS",
+                            "rows": [
+                                {"scenario": "text.json", "status": "PASS"},
+                                {"scenario": "reject_limit.json", "status": "FAIL", "reason": "expected_rejection"},
+                            ],
+                        },
+                        {"kind": "quality", "status": "SKIPPED"},
+                        {"kind": "dubias", "status": "NO_COVERAGE"},
+                    ],
+                },
+            }
+            for i, (tid, prov, mod) in enumerate(
+                [
+                    ("lm-luna", "linkmodel", "gpt-5.6-luna"),
+                    ("req-s56", "requesty", "anthropic/claude-sonnet-5-6"),
+                    ("lm-s56", "linkmodel", "claude-sonnet-5-6"),
+                    ("rout-s56", "routapi", "anthropic/claude-sonnet-5-6"),
+                ]
+            )
+        ],
+    )
+    mon_db = _create_monitor_db(
+        tmp_path / "mon_tok.sqlite",
+        targets=[
+            {"target": "lm-luna-tok", "model": "gpt-5.6-luna", "api": "chat", "scenario": "tokens.sse", "state": "healthy", "audited": True},
+            {"target": "req-s56-spd", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "scenario": "speed.sse", "state": "healthy", "audited": True},
+            {"target": "lm-s56-spd", "model": "claude-sonnet-5-6", "api": "chat", "scenario": "speed.sse", "state": "healthy", "audited": True},
+            {"target": "rout-s56-spd", "model": "anthropic/claude-sonnet-5-6", "api": "chat", "scenario": "speed.sse", "state": "healthy", "audited": True},
+        ],
+        samples=[
+            {"id": 1, "target": "lm-luna-tok", "outcome": "ok"},
+            {"id": 2, "target": "req-s56-spd", "outcome": "ok"},
+            {"id": 3, "target": "lm-s56-spd", "outcome": "ok"},
+            {"id": 4, "target": "rout-s56-spd", "outcome": "ok"},
+        ],
+        economics=[
+            {
+                "sample": 1,
+                "signal": "usage_excess",
+                "payload": {
+                    "rows": [
+                        {"stage": "short", "success": True, "usage_status": "ok", "input_tokens": 36, "output_tokens": 168, "reasoning_tokens": 0},
+                        {"stage": "medium", "success": True, "usage_status": "ok", "input_tokens": 549, "output_tokens": 168, "reasoning_tokens": 0},
+                        {"stage": "long", "success": True, "usage_status": "ok", "input_tokens": 2085, "output_tokens": 168, "reasoning_tokens": 0},
+                    ],
+                    "counts": {
+                        "kind": "o200k_base",
+                        "local_inputs": [30, 543, 2079],
+                        "local_output": 159,
+                        "input_signal": "no_excess",
+                        "output_signal": "suspected_excess",
+                        "input_steps": [],
+                        "output_checks": [
+                            {"stage": "short", "reported": 168, "local": 159, "delta": 9, "tolerance": 8, "excess": True},
+                            {"stage": "medium", "reported": 168, "local": 159, "delta": 9, "tolerance": 8, "excess": True},
+                            {"stage": "long", "reported": 168, "local": 159, "delta": 9, "tolerance": 8, "excess": True},
+                        ],
+                    },
+                },
+            },
+            {
+                "sample": 2,
+                "signal": "clear",
+                "payload": {
+                    "rows": [
+                        {"stage": "single", "success": True, "usage_status": "ok", "input_tokens": 40, "output_tokens": 160, "reasoning_tokens": 0},
+                    ]
+                },
+            },
+            {
+                "sample": 3,
+                "signal": "clear",
+                "payload": {
+                    "rows": [
+                        {"stage": "single", "success": True, "usage_status": "ok", "input_tokens": 43, "output_tokens": 162, "reasoning_tokens": 0},
+                    ]
+                },
+            },
+            {
+                "sample": 4,
+                "signal": "clear",
+                "payload": {
+                    "rows": [
+                        {"stage": "single", "success": True, "usage_status": "ok", "input_tokens": 40, "output_tokens": 260, "reasoning_tokens": 0},
+                    ]
+                },
+            },
+        ],
+    )
+    ui_config = {
+        "providers": {
+            "requesty": {"reference": True},
+            "linkmodel": {"reference": False},
+            "routapi": {"reference": False},
+        }
+    }
+    mon_cfg = {
+        "targets": [
+            {"id": "lm-luna-tok", "base_url": "https://api.linkmodel.ai/v1", "api": "chat", "model": "gpt-5.6-luna"},
+            {"id": "req-s56-spd", "base_url": "https://router.requesty.ai/v1", "api": "chat", "model": "anthropic/claude-sonnet-5-6"},
+            {"id": "lm-s56-spd", "base_url": "https://api.linkmodel.ai/v1", "api": "chat", "model": "claude-sonnet-5-6"},
+            {"id": "rout-s56-spd", "base_url": "https://api.routapi.com/v1", "api": "chat", "model": "anthropic/claude-sonnet-5-6"},
+        ]
+    }
+    ui_config["providers"]["requesty"]["base_url"] = "https://router.requesty.ai/v1"
+    ui_config["providers"]["linkmodel"]["base_url"] = "https://api.linkmodel.ai/v1"
+    ui_config["providers"]["routapi"]["base_url"] = "https://api.routapi.com/v1"
+
+    matrix = ui_data.build_matrix(service_db=svc_db, monitor_db=mon_db, monitor_config=mon_cfg, ui_config=ui_config)
+    by_id = {(p["provider"], p["canonical_model"]): p for p in matrix["pairs"]}
+
+    # 1. Clean reference with only reject_limit -> OK (not WARNING!)
+    req_s56 = by_id[("requesty", "claude-sonnet-5-6")]
+    assert req_s56["dimensions"]["api"]["status"] == "OK"
+    assert req_s56["dimensions"]["api"]["details"]["soft_rejections"] == ["reject_limit:expected_rejection"]
+    assert req_s56["dimensions"]["tokens"]["status"] == "INCONCLUSIVE"
+    assert req_s56["dimensions"]["tokens"]["reason"] == "no_tokenizer"
+    assert req_s56["overall"] == "OK"
+
+    # 2. LinkModel gpt-5.6-luna (+9 output tokens) -> WARNING (small_output_excess), not CRITICAL
+    lm_luna = by_id[("linkmodel", "gpt-5.6-luna")]
+    assert lm_luna["dimensions"]["tokens"]["status"] == "WARNING"
+    assert lm_luna["dimensions"]["tokens"]["reason"] == "small_output_excess"
+    assert lm_luna["overall"] == "WARNING"
+
+    # 3. LinkModel claude-sonnet-5-6 (no_tokenizer, matches Requesty) -> OK (ok_vs_reference)
+    lm_s56 = by_id[("linkmodel", "claude-sonnet-5-6")]
+    assert lm_s56["dimensions"]["tokens"]["status"] == "OK"
+    assert lm_s56["dimensions"]["tokens"]["reason"] == "ok_vs_reference"
+    assert lm_s56["overall"] == "OK"
+
+    # 4. RoutAPI claude-sonnet-5-6 (no_tokenizer, +100 output tokens / +62.5% vs Requesty) -> CRITICAL
+    rout_s56 = by_id[("routapi", "claude-sonnet-5-6")]
+    assert rout_s56["dimensions"]["tokens"]["status"] == "CRITICAL"
+    assert rout_s56["dimensions"]["tokens"]["reason"] == "suspected_excess_vs_reference"
+    assert rout_s56["overall"] == "CRITICAL"
+
+
